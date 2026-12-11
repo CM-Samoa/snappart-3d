@@ -515,7 +515,11 @@
         const right = cylY(Manifold, track, part.h + 2, radius, radius, part.h / 2, ox + span / 2, oz, 32);
         cutter = track.keep(mid.add(left).add(right));
       } else {
-        cutter = cylY(Manifold, track, part.h + 2, radius, radius, part.h / 2, ox, oz, 48);
+        const sides = feat.shape === 'polygon' ? Math.max(3, Math.min(12, Math.round(feat.sides || 6))) : 48;
+        cutter = cylY(Manifold, track, part.h + 2, radius, radius, part.h / 2, ox, oz, sides);
+        if (feat.shape === 'ellipse' && feat.diameterY && feat.diameterY !== diam) {
+          cutter = track.keep(cutter.scale([1, 1, Math.max(0.2, feat.diameterY / diam)]));
+        }
         if (type === 'countersink') {
           const sinkH = Math.min(part.h * 0.4, Math.max(0.8, diam * 0.45));
           const outerR = Math.max(radius + 0.6, diam * 0.85);
@@ -988,6 +992,29 @@
     }
   }
 
+  function surfaceY(part, x, z) {
+    const mesh = displayTriangles(part);
+    if (!mesh) return null;
+    const pos = mesh.positions;
+    const idx = mesh.indices;
+    let best = null;
+    for (let i = 0; i < idx.length; i += 3) {
+      const pts = [0, 1, 2].map((k) => {
+        const vi = idx[i + k] * 3;
+        return localToWorld(part, pos[vi], pos[vi + 1], pos[vi + 2]);
+      });
+      const ax = pts[0][0], az = pts[0][2], bx = pts[1][0], bz = pts[1][2], cx = pts[2][0], cz = pts[2][2];
+      const denom = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+      if (Math.abs(denom) < 1e-8) continue;
+      const u = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / denom;
+      const v = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / denom;
+      if (u < -0.001 || v < -0.001 || u + v > 1.001) continue;
+      const y = pts[0][1] * u + pts[1][1] * v + pts[2][1] * (1 - u - v);
+      if (best == null || y > best) best = y;
+    }
+    return best;
+  }
+
   function placeDrag(moving, nx, nz, parts, opts) {
     const magnet = !opts || opts.magnetSnap !== false;
     const mode = (opts && opts.stackMode) || 'top';
@@ -1023,8 +1050,9 @@
       if (magnet && Math.abs(x - stacked.x) < 7) x = stacked.x;
       if (magnet && Math.abs(z - stacked.z) < 7) z = stacked.z;
       if (mode === 'top') {
-        y = (stacked.y || 0) + stacked.h;
-        hud = 'Stacked on top of ' + stacked.name + ' (Y = ' + y.toFixed(1) + ' mm)';
+        const hit = surfaceY(stacked, x, z);
+        y = hit == null ? (stacked.y || 0) + stacked.h : hit;
+        hud = 'Stacked on ' + stacked.name + ' (Y = ' + y.toFixed(1) + ' mm)';
       } else if (mode === 'below') {
         const otherY = stacked.y || 0;
         if (otherY >= moving.h) {
@@ -1264,6 +1292,7 @@
     splitPart,
     mergeParts,
     placeDrag,
+    surfaceY,
     parseFile,
     takeExportWarning,
     displayTriangles,

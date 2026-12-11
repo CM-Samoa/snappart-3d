@@ -54,11 +54,11 @@ describe('SnapPart 3D shortcuts and history', () => {
       });
     }
 
-    function armDialog(kind, filePath) {
+    function armDialog(kind, shotPath) {
       return spawn('powershell.exe', [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-        path.join(root, 'e2e', 'fill-dialog.ps1'),
-        '-Kind', kind, '-FilePath', filePath,
+        '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File',
+        path.join(root, 'e2e', 'shot-dialog.ps1'),
+        '-Kind', kind, '-Shot', shotPath,
       ], { stdio: 'inherit' });
     }
 
@@ -148,7 +148,10 @@ describe('SnapPart 3D shortcuts and history', () => {
     await shot('nudged');
 
     await clickId('tool-add');
-    const dialog = armDialog('Open', path.join(fixtureDir, 'cylinder-binary.stl'));
+    await browser.execute((chosen) => {
+      window.__snappartTestDialog = { enabled: true, importPath: chosen, exportStl: '', export3mf: '' };
+    }, path.join(fixtureDir, 'cylinder-binary.stl'));
+    const dialog = armDialog('Open', path.join(shotDir, 'keys-dialog-import.png'));
     await clickId('import-file');
     await waitExit(dialog);
     await waitCount(2);

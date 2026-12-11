@@ -78,11 +78,11 @@ describe('SnapPart 3D packaged app', () => {
       return browser.execute(() => window.SnapPartApp.getParts().map((part) => part.id));
     }
 
-    function armDialog(kind, filePath) {
+    function armDialog(kind, shotPath) {
       return spawn('powershell.exe', [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-        path.join(root, 'e2e', 'fill-dialog.ps1'),
-        '-Kind', kind, '-FilePath', filePath,
+        '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File',
+        path.join(root, 'e2e', 'shot-dialog.ps1'),
+        '-Kind', kind, '-Shot', shotPath,
       ], { stdio: 'inherit' });
     }
 
@@ -182,29 +182,57 @@ describe('SnapPart 3D packaged app', () => {
     ]);
     await browser.releaseActions();
     await shot('multi-select');
+    const beforeCombine = await browser.execute((left, right) => {
+      const parts = window.SnapPartApp.getParts();
+      const a = parts.find((part) => part.id === left);
+      const b = parts.find((part) => part.id === right);
+      return { a: window.SnapPartMesh.worldBounds(a), b: window.SnapPartMesh.worldBounds(b) };
+    }, leftId, rightId);
     await clickId('tool-merge');
     const combine = await $('[data-testid="combine"]');
     await combine.waitForExist({ timeout: 10000 });
     if (!(await combine.isEnabled())) throw new Error('shift-click did not select two parts');
     await combine.click();
     await waitCount(5);
-    const combined = await browser.execute(() => {
-      const parts = window.SnapPartApp.getParts();
-      const mesh = parts.find((part) => part.shape === 'mesh');
-      const stats = window.SnapPartApp.renderedStats();
-      const drawn = stats.find((item) => mesh && item.id === mesh.id);
-      return { found: !!mesh, triangles: drawn ? drawn.triangles : 0 };
-    });
-    if (!combined.found || combined.triangles <= 12) {
-      throw new Error('combine did not keep a real mesh ' + JSON.stringify(combined));
+    const combined = await browser.execute((before) => {
+      const mesh = window.SnapPartApp.getParts().find((part) => part.name === 'Merged Solid');
+      const box = mesh && window.SnapPartMesh.worldBounds(mesh);
+      if (!mesh || !box || !before.a || !before.b) return { error: 'missing merged solid' };
+      const min = [0, 1, 2].map((i) => Math.min(before.a.min[i], before.b.min[i]));
+      const max = [0, 1, 2].map((i) => Math.max(before.a.max[i], before.b.max[i]));
+      const delta = [0, 1, 2].map((i) => Math.max(Math.abs(box.min[i] - min[i]), Math.abs(box.max[i] - max[i])));
+      return { delta, box, min, max };
+    }, beforeCombine);
+    if (!combined || combined.error || combined.delta.some((n) => n > 1.5)) {
+      throw new Error('combine did not keep the parts in place ' + JSON.stringify(combined));
     }
     await shot('after-combine');
 
+    const stlPath = path.join(outDir, 'plate.stl');
+    const mfPath = path.join(outDir, 'plate.3mf');
+    const importPath = path.join(fixtureDir, 'cylinder-binary.stl');
+    await browser.execute((chosenImport, chosenStl, chosen3mf) => {
+      window.__snappartTestDialog = {
+        enabled: true,
+        importPath: chosenImport,
+        exportStl: chosenStl,
+        export3mf: chosen3mf,
+      };
+    }, importPath, stlPath, mfPath);
     await clickId('tool-add');
-    const dialog = armDialog('Open', path.join(fixtureDir, 'cylinder-binary.stl'));
+    const dialog = armDialog('Open', path.join(shotDir, 'dialog-import.png'));
     await clickId('import-file');
     await waitExit(dialog);
-    await waitCount(6);
+    if (!fs.existsSync(path.join(shotDir, 'dialog-import.png'))) throw new Error('import dialog screenshot was not saved');
+    try {
+      await waitCount(6);
+    } catch (err) {
+      const info = await browser.execute(() => ({
+        toast: document.documentElement.dataset.lastToast || '',
+        names: window.SnapPartApp.getParts().map((part) => part.name),
+      }));
+      throw new Error('import did not add a part. toast=' + info.toast + ' parts=' + info.names.join(', '));
+    }
     const imported = await browser.execute(() => {
       const parts = window.SnapPartApp.getParts();
       const mesh = parts[parts.length - 1];
@@ -243,9 +271,7 @@ describe('SnapPart 3D packaged app', () => {
     await shot('after-drag');
 
     const count = await partCount();
-    const stlPath = path.join(outDir, 'plate.stl');
-    const mfPath = path.join(outDir, 'plate.3mf');
-    const saveStl = armDialog('Save', stlPath);
+    const saveStl = armDialog('Save', path.join(shotDir, 'dialog-export-stl.png'));
     await clickId('open-export');
     await clickId('export-stl');
     await waitExit(saveStl);
@@ -254,7 +280,7 @@ describe('SnapPart 3D packaged app', () => {
       timeoutMsg: 'STL was not written',
     });
     await shot('after-stl-export');
-    const save3mf = armDialog('Save', mfPath);
+    const save3mf = armDialog('Save', path.join(shotDir, 'dialog-export-3mf.png'));
     await clickId('export-3mf');
     await waitExit(save3mf);
     await browser.waitUntil(() => fs.existsSync(mfPath) && fs.statSync(mfPath).size > 200, {
@@ -267,7 +293,7 @@ describe('SnapPart 3D packaged app', () => {
     const checker3 = spawn('python', [path.join(root, 'tests', 'validate_export.py'), '3mf', mfPath, String(count)], { stdio: 'inherit' });
     await waitExit(checker3);
 
-    await clickText('✕');
+    await clickId('close-export');
     await clickId('open-ai');
     await clickId('ai-settings-open');
     await shot('settings-before-models');
@@ -285,5 +311,68 @@ describe('SnapPart 3D packaged app', () => {
     const model = await $('input[data-testid="ai-model"]').getValue();
     if (model !== 'gemma4:12b') throw new Error('model field is ' + model);
     await shot('settings-models');
+
+    await clickId('tool-rotate');
+    await clickId('rotate-z-90');
+    const rolled = await browser.execute(() => window.SnapPartApp.getParts().find((part) => Math.abs(part.rz || 0) > 1));
+    if (!rolled) throw new Error('Z snap did not rotate a part');
+    await shot('rotate-z');
+
+    await clickId('tool-hole');
+    const fastener = await $('select[data-testid="fastener-preset"]');
+    await fastener.selectByAttribute('value', 'M6');
+    await browser.waitUntil(async () => {
+      const diameter = await browser.execute(() => {
+        const live = document.querySelector('[data-testid="field-Hole Width / Diameter (or Drag Ring)"]');
+        return live ? Number(live.value) : 0;
+      });
+      return Math.abs(diameter - 6.6) < 0.2;
+    }, { timeout: 8000, timeoutMsg: 'M6 normal clearance was not applied' });
+    const shape = await $('select[data-testid="hole-shape"]');
+    await shape.selectByAttribute('value', 'polygon');
+    const sides = await $('select[data-testid="hole-sides"]');
+    await sides.selectByAttribute('value', '6');
+    await shot('hole-fastener');
+
+    await clickId('tool-cut');
+    const cut = await $('[data-testid="cut-offset"]');
+    const span = await browser.execute(() => {
+      const slider = document.querySelector('[data-testid="cut-offset"]');
+      const part = window.SnapPartApp.getParts()[0];
+      return { min: Number(slider.min), max: Number(slider.max), width: part.w };
+    });
+    if (!(span.max > 8 && span.min < -8)) throw new Error('cut slider does not cover the part: ' + JSON.stringify(span));
+    await shot('cut-full-span');
+
+    await clickId('tool-indent');
+    const indentY = await $('[data-testid="indent-y"]');
+    await indentY.setValue('3');
+    await shot('indent-y');
+
+    await clickId('tool-stretch');
+    await shot('stretch-handles');
+
+    const landing = await browser.execute(() => {
+      const hollow = window.SnapPartApp.getParts().find((part) => part.hollow);
+      if (!hollow || !window.SnapPartMesh.placeDrag) return null;
+      const probe = { id: 'probe', name: 'probe', w: 6, d: 6, h: 4, y: 0, shape: 'box' };
+      return window.SnapPartMesh.placeDrag(probe, hollow.x, hollow.z, [hollow], { stackMode: 'top', magnetSnap: false });
+    });
+    if (!landing || landing.y <= 0 || landing.y > 8) throw new Error('hollow landing height was ' + JSON.stringify(landing));
+    await shot('hollow-landing');
+
+    await clickId('open-ai');
+    const aiHead = await $('[data-testid="ai-panel-header"]');
+    const toolsHead = await $('[data-testid="tools-header"]');
+    await browser.action('pointer')
+      .move({ origin: aiHead, x: 0, y: 0 })
+      .down({ button: 0 })
+      .pause(80)
+      .move({ origin: toolsHead, x: 0, y: 0, duration: 400 })
+      .up({ button: 0 })
+      .perform();
+    const tabs = await $('[data-testid="panel-tabs"]');
+    await tabs.waitForDisplayed({ timeout: 8000 });
+    await shot('docked-panels');
   });
 });
