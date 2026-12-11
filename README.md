@@ -4,14 +4,14 @@
 
 SnapPart 3D is a beginner-friendly snap-together 3D modeler for 3D printing. Drop shapes on a build plate, snap them together, cut and resize them, and export STL or 3MF. An optional AI panel can edit the selected part. It talks to local [Ollama](https://ollama.com) by default, and it can also use other providers.
 
-Version 0.1.2 is an unsigned desktop app for Windows and macOS, licensed under Apache-2.0. Use this release. Version 0.1.0 opens a blank window. Version 0.1.1 imports meshes as blocks, cannot list local Ollama models, and collapses Combine.
+Version 0.1.3 is an unsigned desktop app for Windows and macOS, licensed under Apache-2.0. Use this release. Earlier releases: 0.1.0 opens a blank window, and 0.1.1 imports meshes as blocks and cannot export a hollow plate.
 
 ## Download
 
 Installers are on the [Releases](https://github.com/CM-Samoa/snappart-3d/releases) page.
 
-- Windows: [SnapPart.3D_0.1.2_x64-setup.exe](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.2/SnapPart.3D_0.1.2_x64-setup.exe) (NSIS) and [SnapPart.3D_0.1.2_x64_en-US.msi](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.2/SnapPart.3D_0.1.2_x64_en-US.msi)
-- macOS: [SnapPart.3D_0.1.2_universal.dmg](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.2/SnapPart.3D_0.1.2_universal.dmg)
+- Windows: [SnapPart.3D_0.1.3_x64-setup.exe](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.3/SnapPart.3D_0.1.3_x64-setup.exe) (NSIS) and [SnapPart.3D_0.1.3_x64_en-US.msi](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.3/SnapPart.3D_0.1.3_x64_en-US.msi)
+- macOS: [SnapPart.3D_0.1.3_universal.dmg](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.3/SnapPart.3D_0.1.3_universal.dmg)
 
 The build plate starts empty. The grid and the printer bed stay visible.
 
@@ -24,7 +24,7 @@ These builds are not code-signed. The operating system will warn you.
 If the only choice is **Don't run**, the download still has the Mark of the Web. Unblock the installer, then open it again:
 
 ```powershell
-Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.2_x64-setup.exe"
+Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.3_x64-setup.exe"
 ```
 
 The same checkbox is in the file's Properties window: tick **Unblock**, then **Apply**. Unblocking removes the zone mark. It does not satisfy Smart App Control.

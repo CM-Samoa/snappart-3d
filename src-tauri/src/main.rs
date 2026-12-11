@@ -188,6 +188,20 @@ struct PackagedTestConfig {
 }
 
 #[tauri::command]
+fn write_export(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    if path.trim().is_empty() || bytes.is_empty() || bytes.len() > 200_000_000 {
+        return Err("Could not write the file.".to_string());
+    }
+    let target = std::path::PathBuf::from(&path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|_| "Could not create the destination folder.".to_string())?;
+        }
+    }
+    std::fs::write(&target, bytes).map_err(|_| "Could not write the file.".to_string())
+}
+
+#[tauri::command]
 fn packaged_test_config() -> PackagedTestConfig {
     PackagedTestConfig {
         fixtures: std::env::var("SNAPPART_FIXTURES").unwrap_or_default(),
@@ -206,7 +220,8 @@ fn main() {
             key_clear,
             boot_report,
             http_request,
-            packaged_test_config
+            packaged_test_config,
+            write_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running SnapPart 3D");

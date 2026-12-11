@@ -2273,7 +2273,7 @@
       };
 
       const downloadSTL = async () => {
-        if (!parts.length) {
+        if (!stateRef.current.parts.length) {
           showToast('Add a part before exporting.');
           return;
         }
@@ -2281,16 +2281,23 @@
           showToast('Modeling tools are still starting. Try the export again in a moment.');
           return;
         }
-        const bytes = window.SnapPartMesh.exportSTL(parts);
+        const plate = stateRef.current.parts;
+        const bytes = window.SnapPartMesh.exportSTL(plate);
+        const warning = window.SnapPartMesh.takeExportWarning ? window.SnapPartMesh.takeExportWarning() : '';
         if (!bytes) {
-          showToast('Could not build a solid for the STL export.');
+          showToast(window.SnapPartMeshError || 'Could not build a solid for the STL export.');
           return;
         }
-        await saveBytes('SnapPart3D_Model.stl', bytes, 'model/stl', [{ name: 'STL mesh', extensions: ['stl'] }]);
+        try {
+          const saved = await saveBytes('SnapPart3D_Model.stl', bytes, 'model/stl', [{ name: 'STL mesh', extensions: ['stl'] }]);
+          if (saved) showToast(warning ? 'Saved STL. ' + warning : 'Saved SnapPart3D_Model.stl');
+        } catch (err) {
+          showToast(err && err.message ? String(err.message) : 'Could not write the STL file.');
+        }
       };
 
       const download3MF = async () => {
-        if (!parts.length) {
+        if (!stateRef.current.parts.length) {
           showToast('Add a part before exporting.');
           return;
         }
@@ -2298,12 +2305,19 @@
           showToast('Modeling tools are still starting. Try the export again in a moment.');
           return;
         }
-        const bytes = window.SnapPartMesh.export3MF(parts);
+        const plate = stateRef.current.parts;
+        const bytes = window.SnapPartMesh.export3MF(plate);
+        const warning = window.SnapPartMesh.takeExportWarning ? window.SnapPartMesh.takeExportWarning() : '';
         if (!bytes) {
-          showToast('Could not build a solid for the 3MF export.');
+          showToast(window.SnapPartMeshError || 'Could not build a solid for the 3MF export.');
           return;
         }
-        await saveBytes('SnapPart3D_Plate.3mf', bytes, 'model/3mf', [{ name: '3MF', extensions: ['3mf'] }]);
+        try {
+          const saved = await saveBytes('SnapPart3D_Plate.3mf', bytes, 'model/3mf', [{ name: '3MF', extensions: ['3mf'] }]);
+          if (saved) showToast(warning ? 'Saved 3MF. ' + warning : 'Saved SnapPart3D_Plate.3mf');
+        } catch (err) {
+          showToast(err && err.message ? String(err.message) : 'Could not write the 3MF file.');
+        }
       };
 
       const currentPreset = () => window.SnapPartAI.presetById(aiSettings.providerId);
@@ -2768,6 +2782,19 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
           });
           return stats;
         },
+        screenPoint: (index) => {
+          const part = stateRef.current.parts[index];
+          const camera = cameraRef.current;
+          const dom = document.querySelector('[data-testid="viewport"]');
+          if (!part || !camera || !dom) return null;
+          const world = new THREE.Vector3(part.x || 0, (part.y || 0) + part.h / 2, part.z || 0);
+          const projected = world.project(camera);
+          const rect = dom.getBoundingClientRect();
+          return {
+            x: Math.round((projected.x * 0.5 + 0.5) * rect.width),
+            y: Math.round((-projected.y * 0.5 + 0.5) * rect.height),
+          };
+        },
         ready: () => !!(window.SnapPartMesh && window.SnapPartMesh.isReady()),
       };
 
@@ -3201,7 +3228,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     <button onClick={() => setSelectedIds(parts.map(p => p.id))} className="w-full py-2 rounded-xl border border-slate-700 hover:bg-slate-800 text-slate-200">
                       Select All Parts ({parts.length})
                     </button>
-                    <button onClick={mergeSelectedParts} disabled={selectedIds.length < 2} className="w-full py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-white font-bold">
+                    <button data-testid="combine" onClick={mergeSelectedParts} disabled={selectedIds.length < 2} className="w-full py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-white font-bold">
                       Merge into One Solid
                     </button>
                   </>

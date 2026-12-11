@@ -409,6 +409,7 @@
     const wall = Math.max(0.8, Math.min(part.hollow.wall || 2.4, part.w * 0.45, part.d * 0.45, part.h * 0.8));
     const iw = Math.max(0.4, part.w - 2 * wall);
     const id = Math.max(0.4, part.d - 2 * wall);
+    // The cutter rises above the top, so the opening is a rim and the shell stays a closed solid.
     const cutterH = part.h - wall + 2;
     let inner = track.keep(Manifold.cube([iw, cutterH, id], true));
     inner = track.keep(inner.translate([0, wall + cutterH / 2, 0]));
@@ -625,10 +626,39 @@
     return [nx / len, ny / len, nz / len];
   }
 
+  function noteExportWarning(part) {
+    const name = part && part.name ? part.name : 'A part';
+    const line = name + ' was not a closed solid, so its triangles were written directly.';
+    if (!root.SnapPartExportWarning) root.SnapPartExportWarning = line;
+    else if (root.SnapPartExportWarning.indexOf(line) < 0) root.SnapPartExportWarning += ' ' + line;
+  }
+
+  function exportGeometry(part) {
+    let local = null;
+    try {
+      local = buildLocal(part);
+    } catch (err) {
+      root.SnapPartMeshError = err && err.message ? String(err.message) : 'solid-failed';
+    }
+    if (local && local.indices && local.indices.length >= 3) return local;
+    if (part && part.shape === 'mesh' && part.mesh && part.mesh.positions && part.mesh.positions.length >= 9) {
+      noteExportWarning(part);
+      const raw = scaledMesh(part);
+      return weldTriangles(raw.positions, raw.indices) || raw;
+    }
+    return null;
+  }
+
+  function takeExportWarning() {
+    const message = root.SnapPartExportWarning || '';
+    root.SnapPartExportWarning = '';
+    return message;
+  }
+
   function collectTriangles(parts) {
     const all = [];
     (parts || []).forEach((part) => {
-      const local = buildLocal(part);
+      const local = exportGeometry(part);
       if (!local) return;
       worldTriangles(part, local).forEach((face) => {
         all.push([toZUp(face[0]), toZUp(face[1]), toZUp(face[2])]);
@@ -668,12 +698,77 @@
     return String(rounded);
   }
 
+  function crc32(bytes) {
+    if (!crc32.table) {
+      const table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        table[n] = c >>> 0;
+      }
+      crc32.table = table;
+    }
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) crc = crc32.table[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function storeZip(entries) {
+    const names = Object.keys(entries);
+    const locals = [];
+    const central = [];
+    let offset = 0;
+    names.forEach((name) => {
+      const data = entries[name];
+      const nameBytes = new TextEncoder().encode(name);
+      const crc = crc32(data);
+      const local = new Uint8Array(30 + nameBytes.length + data.length);
+      const view = new DataView(local.buffer);
+      view.setUint32(0, 0x04034b50, true);
+      view.setUint16(4, 20, true);
+      view.setUint32(14, crc, true);
+      view.setUint32(18, data.length, true);
+      view.setUint32(22, data.length, true);
+      view.setUint16(26, nameBytes.length, true);
+      local.set(nameBytes, 30);
+      local.set(data, 30 + nameBytes.length);
+      locals.push(local);
+      const head = new Uint8Array(46 + nameBytes.length);
+      const headView = new DataView(head.buffer);
+      headView.setUint32(0, 0x02014b50, true);
+      headView.setUint16(4, 20, true);
+      headView.setUint16(6, 20, true);
+      headView.setUint32(16, crc, true);
+      headView.setUint32(20, data.length, true);
+      headView.setUint32(24, data.length, true);
+      headView.setUint16(28, nameBytes.length, true);
+      headView.setUint32(42, offset, true);
+      head.set(nameBytes, 46);
+      central.push(head);
+      offset += local.length;
+    });
+    const centralSize = central.reduce((sum, chunk) => sum + chunk.length, 0);
+    const end = new Uint8Array(22);
+    const endView = new DataView(end.buffer);
+    endView.setUint32(0, 0x06054b50, true);
+    endView.setUint16(8, names.length, true);
+    endView.setUint16(10, names.length, true);
+    endView.setUint32(12, centralSize, true);
+    endView.setUint32(16, offset, true);
+    const out = new Uint8Array(offset + centralSize + end.length);
+    let cursor = 0;
+    locals.concat(central, [end]).forEach((chunk) => {
+      out.set(chunk, cursor);
+      cursor += chunk.length;
+    });
+    return out;
+  }
+
   function export3MF(parts) {
     const fflate = root.fflate;
-    if (!fflate || !fflate.zipSync) return null;
     const objects = [];
     (parts || []).forEach((part) => {
-      const local = buildLocal(part);
+      const local = exportGeometry(part);
       if (!local) return;
       const positions = local.positions;
       const indices = local.indices;
@@ -730,11 +825,14 @@
       '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
       '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>' +
       '</Relationships>';
-    const files = {};
-    files['[Content_Types].xml'] = fflate.strToU8(contentTypes);
-    files['_rels/.rels'] = fflate.strToU8(rels);
-    files['3D/3dmodel.model'] = fflate.strToU8(model);
-    return fflate.zipSync(files);
+    const encode = fflate && fflate.strToU8 ? (text) => fflate.strToU8(text) : (text) => new TextEncoder().encode(text);
+    const files = {
+      '[Content_Types].xml': encode(contentTypes),
+      '_rels/.rels': encode(rels),
+      '3D/3dmodel.model': encode(model),
+    };
+    if (fflate && fflate.zipSync) return fflate.zipSync(files);
+    return storeZip(files);
   }
 
   function meshPartFromSolid(solid, name, color, anchor) {
@@ -1167,6 +1265,7 @@
     mergeParts,
     placeDrag,
     parseFile,
+    takeExportWarning,
     displayTriangles,
     worldBounds,
     worldToLocal,

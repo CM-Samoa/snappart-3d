@@ -38,8 +38,48 @@ cleanup() {
 }
 trap cleanup EXIT
 
+SHOTS="$PWD/test-results/macos-shots"
+rm -rf "$SHOTS"
+mkdir -p "$SHOTS"
+shot_n=0
+seen=0
+capture_step() {
+  local win
+  win=$(swift - << 'SWIFT'
+import CoreGraphics
+let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
+for window in info {
+  let owner = (window[kCGWindowOwnerName as String] as? String) ?? ""
+  let name = (window[kCGWindowName as String] as? String) ?? ""
+  let layer = (window[kCGWindowLayer as String] as? Int) ?? 0
+  let ownerMatch = owner.range(of: "snappart", options: .caseInsensitive) != nil
+  let nameMatch = name.range(of: "SnapPart", options: .caseInsensitive) != nil
+  if layer == 0 && (ownerMatch || nameMatch) {
+    if let number = window[kCGWindowNumber as String] as? Int {
+      print(number)
+      break
+    }
+  }
+}
+SWIFT
+)
+  if [[ -n "$win" ]]; then
+    shot_n=$((shot_n + 1))
+    screencapture -l "$win" -o "$SHOTS/$(printf '%02d' "$shot_n").png" || true
+  fi
+}
+
+# WKWebView has no webdriver, so this job records the live window while the
+# packaged checks run. The Windows job clicks the buttons and the save dialog.
 ready=0
 for _ in $(seq 1 90); do
+  if [[ -f "$LOG" ]]; then
+    marks=$(grep -c -E 'import-ok|merge-ok|ollama-ok|^ready' "$LOG" || true)
+    if [[ "${marks:-0}" -gt "$seen" ]]; then
+      capture_step
+      seen=$marks
+    fi
+  fi
   if [[ -f "$LOG" ]] && grep -q $'^ready\t' "$LOG" && grep -q 'packaged checks passed' "$LOG"; then
     ready=1
     break

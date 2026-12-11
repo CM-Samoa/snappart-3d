@@ -11,6 +11,7 @@
     "allow-boot-report",
     "allow-http-request",
     "allow-packaged-test-config",
+    "allow-write-export",
     "dialog:allow-open",
     "dialog:allow-save",
     "fs:allow-read-file",

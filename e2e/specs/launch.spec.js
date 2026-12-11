@@ -1,3 +1,4 @@
+import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -31,46 +32,258 @@ describe('SnapPart 3D packaged app', () => {
     });
   });
 
-  it('imports real meshes, combines them in place, and talks to Ollama without a key', async () => {
+  it('clicks through hollow, hole, cut, combine, import, drag, export, and Ollama', async () => {
+    const shotDir = path.join(root, 'e2e', 'shots');
+    const outDir = path.join(os.homedir(), 'snappart-export');
+    fs.rmSync(shotDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.mkdirSync(shotDir, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
     fs.rmSync(fixtureDir, { recursive: true, force: true });
     fs.mkdirSync(fixtureDir, { recursive: true });
-    for (const name of ['cylinder-binary.stl', 'cylinder-ascii.stl', 'wedge.obj', 'plate.3mf']) {
-      fs.copyFileSync(path.join(root, 'tests', 'fixtures', name), path.join(fixtureDir, name));
+    fs.copyFileSync(path.join(root, 'tests', 'fixtures', 'cylinder-binary.stl'), path.join(fixtureDir, 'cylinder-binary.stl'));
+    let shotIndex = 0;
+
+    async function shot(name) {
+      shotIndex += 1;
+      const file = path.join(shotDir, String(shotIndex).padStart(2, '0') + '-' + name + '.png');
+      await browser.saveScreenshot(file);
+      console.log('screenshot ' + file);
     }
-    const report = await browser.execute(async (dir) => {
-      return window.SnapPartChecks.runOnce({
-        fixtures: dir,
-        ollama: 'http://127.0.0.1:18114/v1/',
+
+    async function clickId(id) {
+      const el = await $('[data-testid="' + id + '"]');
+      await el.waitForClickable({ timeout: 20000 });
+      await el.click();
+    }
+
+    async function clickText(text) {
+      const el = await $('button=' + text);
+      await el.waitForClickable({ timeout: 15000 });
+      await el.click();
+    }
+
+    async function partCount() {
+      return browser.execute(() => window.SnapPartApp.partCount());
+    }
+
+    async function waitCount(count) {
+      await browser.waitUntil(async () => (await partCount()) === count, {
+        timeout: 20000,
+        timeoutMsg: 'expected ' + count + ' parts, saw ' + (await partCount()),
       });
-    }, fixtureDir);
-    if (!report.ok) throw new Error(report.lines.join('\n'));
-    const text = report.lines.join('\n');
-    expect(text).toContain('import-ok cylinder-binary.stl');
-    expect(text).toContain('import-ok cylinder-ascii.stl');
-    expect(text).toContain('import-ok wedge.obj');
-    expect(text).toContain('import-ok plate.3mf');
-    expect(text).toContain('merge-ok');
-    expect(text).toContain('gemma4:12b');
-    expect(text).toContain('ollama-ok');
+    }
 
-    const errors = await browser.execute(() => window.__snappartErrors || []);
-    const real = errors.filter((line) => !/Failed to load resource|ERR_CONNECTION_REFUSED|18114/.test(line));
-    expect(real).toEqual([]);
+    async function partIds() {
+      return browser.execute(() => window.SnapPartApp.getParts().map((part) => part.id));
+    }
 
-    await $('button[data-testid="open-ai"]').click();
-    await $('button[data-testid="ai-settings-open"]').click();
+    function armDialog(kind, filePath) {
+      return spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+        path.join(root, 'e2e', 'fill-dialog.ps1'),
+        '-Kind', kind, '-FilePath', filePath,
+      ], { stdio: 'inherit' });
+    }
+
+    function waitExit(child) {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error('The file dialog was not completed.'));
+        }, 30000);
+        child.on('exit', (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error('The file dialog helper exited with ' + code));
+        });
+      });
+    }
+
+    await shot('empty-plate');
+    await clickId('tool-add');
+    await clickId('add-shape');
+    await waitCount(1);
+    await shot('after-add-box');
+    await clickId('tool-hollow');
+    await clickText('Apply Hollow Shell');
+    await browser.waitUntil(async () => browser.execute(() => {
+      const part = window.SnapPartApp.getParts()[0];
+      return !!(part && part.hollow && part.hollow.mode === 'hollow');
+    }), { timeout: 10000, timeoutMsg: 'hollow was not applied' });
+    await shot('after-hollow');
+
+    await clickId('tool-add');
+    await clickId('add-shape');
+    await waitCount(2);
+    await clickId('tool-hole');
+    await clickText('Apply Hole / Mount');
+    await browser.waitUntil(async () => browser.execute(() => {
+      const part = window.SnapPartApp.getParts()[1];
+      return !!(part && part.features && part.features.length);
+    }), { timeout: 10000, timeoutMsg: 'hole was not applied' });
+    await shot('after-hole');
+
+    await clickId('tool-add');
+    await clickId('add-shape');
+    await waitCount(3);
+    await clickId('tool-cut');
+    const slider = await $('input[type="range"]');
+    await slider.waitForDisplayed({ timeout: 10000 });
+    const before = Number(await slider.getValue());
+    await browser.action('pointer')
+      .move({ origin: slider, x: -30, y: 0 })
+      .down({ button: 0 })
+      .pause(80)
+      .move({ origin: slider, x: 40, y: 0, duration: 400 })
+      .up({ button: 0 })
+      .perform();
+    const after = Number(await slider.getValue());
+    if (after === before) throw new Error('cut slider did not move: ' + before);
+    await shot('cut-slider');
+    await clickText('Flat Cut');
+    await clickText('Split Part Now');
+    await waitCount(4);
+    await shot('after-cut');
+
+    await clickId('tool-add');
+    await clickId('add-shape');
+    await clickId('add-shape');
+    await waitCount(6);
+    const ids = await partIds();
+    const leftId = ids[ids.length - 2];
+    const rightId = ids[ids.length - 1];
+    await clickId('part-' + leftId);
+    const right = await $('[data-testid="part-' + rightId + '"]');
+    await right.waitForClickable({ timeout: 10000 });
+    const rightIdRaw = await right.elementId;
+    await browser.performActions([
+      {
+        type: 'key',
+        id: 'keyboard',
+        actions: [
+          { type: 'keyDown', value: '\uE008' },
+          { type: 'pause', duration: 40 },
+          { type: 'pause', duration: 40 },
+          { type: 'keyUp', value: '\uE008' },
+        ],
+      },
+      {
+        type: 'pointer',
+        id: 'mouse',
+        parameters: { pointerType: 'mouse' },
+        actions: [
+          { type: 'pointerMove', duration: 0, origin: { 'element-6066-11e4-a52e-4f735466cecf': rightIdRaw }, x: 0, y: 0 },
+          { type: 'pointerDown', button: 0 },
+          { type: 'pointerUp', button: 0 },
+          { type: 'pause', duration: 40 },
+        ],
+      },
+    ]);
+    await browser.releaseActions();
+    await shot('multi-select');
+    await clickId('tool-merge');
+    const combine = await $('[data-testid="combine"]');
+    await combine.waitForExist({ timeout: 10000 });
+    if (!(await combine.isEnabled())) throw new Error('shift-click did not select two parts');
+    await combine.click();
+    await waitCount(5);
+    const combined = await browser.execute(() => {
+      const parts = window.SnapPartApp.getParts();
+      const mesh = parts.find((part) => part.shape === 'mesh');
+      const stats = window.SnapPartApp.renderedStats();
+      const drawn = stats.find((item) => mesh && item.id === mesh.id);
+      return { found: !!mesh, triangles: drawn ? drawn.triangles : 0 };
+    });
+    if (!combined.found || combined.triangles <= 12) {
+      throw new Error('combine did not keep a real mesh ' + JSON.stringify(combined));
+    }
+    await shot('after-combine');
+
+    await clickId('tool-add');
+    const dialog = armDialog('Open', path.join(fixtureDir, 'cylinder-binary.stl'));
+    await clickId('import-file');
+    await waitExit(dialog);
+    await waitCount(6);
+    const imported = await browser.execute(() => {
+      const parts = window.SnapPartApp.getParts();
+      const mesh = parts[parts.length - 1];
+      const stats = window.SnapPartApp.renderedStats();
+      const drawn = stats.find((item) => item.id === mesh.id);
+      const box = window.SnapPartMesh.worldBounds(mesh);
+      return {
+        triangles: drawn ? drawn.triangles : 0,
+        width: box ? box.max[0] - box.min[0] : 0,
+        height: box ? box.max[1] - box.min[1] : 0,
+      };
+    });
+    if (imported.triangles < 80) throw new Error('imported cylinder rendered ' + imported.triangles + ' triangles');
+    if (Math.abs(imported.height - 30) > 2 || Math.abs(imported.width - 20) > 2) {
+      throw new Error('imported bounds ' + JSON.stringify(imported));
+    }
+    await shot('after-import');
+
+    const beforeX = await browser.execute(() => window.SnapPartApp.getParts()[5].x);
+    const point = await browser.execute(() => window.SnapPartApp.screenPoint(5));
+    const viewport = await $('[data-testid="viewport"]');
+    const size = await viewport.getSize();
+    if (!point) throw new Error('could not project the imported part');
+    const originX = Math.round(point.x - size.width / 2);
+    const originY = Math.round(point.y - size.height / 2);
+    await browser.action('pointer')
+      .move({ origin: viewport, x: originX, y: originY })
+      .down({ button: 0 })
+      .pause(100)
+      .move({ origin: viewport, x: originX + 120, y: originY, duration: 500 })
+      .up({ button: 0 })
+      .perform();
+    await browser.pause(300);
+    const afterX = await browser.execute(() => window.SnapPartApp.getParts()[5].x);
+    if (Math.abs(afterX - beforeX) < 1) throw new Error('drag did not move the part: ' + beforeX + ' -> ' + afterX);
+    await shot('after-drag');
+
+    const count = await partCount();
+    const stlPath = path.join(outDir, 'plate.stl');
+    const mfPath = path.join(outDir, 'plate.3mf');
+    const saveStl = armDialog('Save', stlPath);
+    await clickId('open-export');
+    await clickId('export-stl');
+    await waitExit(saveStl);
+    await browser.waitUntil(() => fs.existsSync(stlPath) && fs.statSync(stlPath).size > 200, {
+      timeout: 15000,
+      timeoutMsg: 'STL was not written',
+    });
+    await shot('after-stl-export');
+    const save3mf = armDialog('Save', mfPath);
+    await clickId('export-3mf');
+    await waitExit(save3mf);
+    await browser.waitUntil(() => fs.existsSync(mfPath) && fs.statSync(mfPath).size > 200, {
+      timeout: 15000,
+      timeoutMsg: '3MF was not written',
+    });
+    await shot('after-3mf-export');
+    const checker = spawn('python', [path.join(root, 'tests', 'validate_export.py'), 'stl', stlPath, String(count)], { stdio: 'inherit' });
+    await waitExit(checker);
+    const checker3 = spawn('python', [path.join(root, 'tests', 'validate_export.py'), '3mf', mfPath, String(count)], { stdio: 'inherit' });
+    await waitExit(checker3);
+
+    await clickText('✕');
+    await clickId('open-ai');
+    await clickId('ai-settings-open');
+    await shot('settings-before-models');
     const provider = await $('select[data-testid="ai-provider"]');
     await provider.selectByAttribute('value', 'ollama');
     const keyLabel = await $('label*=API key').getText();
-    expect(keyLabel).toContain('optional');
-    const url = await $('input[data-testid="ai-base-url"]');
-    await url.setValue('http://127.0.0.1:18114/v1/');
-    const key = await $('input[data-testid="ai-key"]');
-    await key.setValue('');
-    await $('button[data-testid="ai-refresh-models"]').click();
-    await browser.waitUntil(async () => (await $('p[data-testid="ai-test-result"]').getText()).includes('gemma4:12b')
-      || (await $('p[data-testid="ai-test-result"]').getText()).includes('Found'), { timeout: 20000 });
-    const result = await $('p[data-testid="ai-test-result"]').getText();
-    expect(result).toMatch(/gemma4:12b|Found/);
+    if (keyLabel.indexOf('optional') < 0) throw new Error('Ollama key label was not optional: ' + keyLabel);
+    await $('input[data-testid="ai-base-url"]').setValue('http://127.0.0.1:18114/v1/');
+    await $('input[data-testid="ai-key"]').setValue('');
+    await clickId('ai-refresh-models');
+    await browser.waitUntil(async () => {
+      const text = await $('p[data-testid="ai-test-result"]').getText();
+      return text.indexOf('Found') >= 0 || text.indexOf('gemma4:12b') >= 0;
+    }, { timeout: 20000, timeoutMsg: 'Ollama models did not appear' });
+    const model = await $('input[data-testid="ai-model"]').getValue();
+    if (model !== 'gemma4:12b') throw new Error('model field is ' + model);
+    await shot('settings-models');
   });
 });

@@ -74,7 +74,10 @@
         ok = false;
       }
     }
-    lines.push((ok ? 'import-ok ' : 'import-bad ') + name + ' ' + summary);
+    const line = (ok ? 'import-ok ' : 'import-bad ') + name + ' ' + summary;
+    lines.push(line);
+    report(ok ? 'check' : 'error', line);
+    await wait(900);
     return ok;
   }
 
@@ -111,10 +114,13 @@
       && Math.abs(box.max[1] - maxY) < 1.5
       && Math.abs(box.min[2] - minZ) < 1.5
       && Math.abs(box.max[2] - maxZ) < 1.5;
-    lines.push((ok ? 'merge-ok ' : 'merge-fail ') + 'parts=1 tris=' + rendered
+    const line = (ok ? 'merge-ok ' : 'merge-fail ') + 'parts=1 tris=' + rendered
       + ' min=' + (box ? box.min.map((n) => n.toFixed(2)).join(',') : '')
       + ' max=' + (box ? box.max.map((n) => n.toFixed(2)).join(',') : '')
-      + ' ids=' + ids.length);
+      + ' ids=' + ids.length;
+    lines.push(line);
+    report(ok ? 'check' : 'error', line);
+    await wait(900);
     const moved = Object.assign({}, after[0], { x: after[0].x + 15 });
     const movedBox = boundsOf(moved);
     if (!movedBox || Math.abs((movedBox.min[0] - box.min[0]) - 15) > 1) {
@@ -157,7 +163,10 @@
     const summary = chat && (chat.summary || '');
     const width = chat && chat.ops && chat.ops.w;
     const ok = !!(chat && chat.ok && width === 55);
-    lines.push((ok ? 'ollama-ok ' : 'ollama-fail ') + 'models=' + listed.models.join(',') + ' reply=' + summary + ' w=' + width);
+    const line = (ok ? 'ollama-ok ' : 'ollama-fail ') + 'models=' + listed.models.join(',') + ' reply=' + summary + ' w=' + width;
+    lines.push(line);
+    report(ok ? 'check' : 'error', line);
+    await wait(900);
     return ok;
   }
 
@@ -175,7 +184,6 @@
     ok = await checkFile(dir, 'plate.3mf', { parts: 2, minTriangles: 24, separated: true }, lines) && ok;
     ok = await checkMerge(lines) && ok;
     if (cfg.ollama) ok = await checkOllama(cfg.ollama, lines) && ok;
-    lines.forEach((line) => report(ok ? 'check' : 'error', line));
     if (!ok) report('error', 'packaged checks failed');
     else report('check', 'packaged checks passed');
     return { ok, lines };

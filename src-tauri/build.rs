@@ -8,6 +8,7 @@ fn main() {
                 "boot_report",
                 "http_request",
                 "packaged_test_config",
+                "write_export",
             ]),
         ),
     )

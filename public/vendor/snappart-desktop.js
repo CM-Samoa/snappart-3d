@@ -495,18 +495,29 @@
   }
   async function saveBytes(defaultName, bytes, filters) {
     if (!isTauri()) return null;
-    const path = await save({
+    const picked = await save({
+      title: "SnapPart Export",
       defaultPath: defaultName,
       filters: filters || []
     });
-    if (!path) return null;
+    if (!picked) return null;
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    await writeFile(path, data);
-    return path;
+    try {
+      await invoke("write_export", { path: picked, bytes: Array.from(data) });
+    } catch (err) {
+      try {
+        await writeFile(picked, data);
+      } catch (writeErr) {
+        const message = err && err.message || writeErr && writeErr.message || "Could not write the file.";
+        throw new Error(String(message));
+      }
+    }
+    return picked;
   }
   async function openFile() {
     if (!isTauri()) return null;
     const path = await open({
+      title: "SnapPart Import",
       multiple: false,
       filters: [{ name: "3D model", extensions: ["stl", "3mf", "obj"] }]
     });
