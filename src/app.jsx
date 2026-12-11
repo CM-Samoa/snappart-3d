@@ -339,6 +339,7 @@
       const clipboardRef = useRef([]);
 
       const [toastMsg, setToastMsg] = useState(null);
+      const [dropActive, setDropActive] = useState(false);
       const [snapHud, setSnapHud] = useState(null);
       const [showExportModal, setShowExportModal] = useState(false);
 
@@ -569,6 +570,63 @@
           window.removeEventListener('keyup', onKeyUp);
         };
       }, []);
+
+      // Dropping a model file on the window imports it. The desktop window turns
+      // off Tauri's own file drop (dragDropEnabled is false), so without these
+      // handlers the webview would open the dropped file and replace the app.
+      useEffect(() => {
+        const hasFiles = (e) => {
+          const types = e.dataTransfer && e.dataTransfer.types;
+          if (!types) return false;
+          for (let i = 0; i < types.length; i++) {
+            if (types[i] === 'Files') return true;
+          }
+          return false;
+        };
+        let depth = 0;
+        const onDragEnter = (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          depth += 1;
+          setDropActive(true);
+        };
+        const onDragOver = (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        };
+        const onDragLeave = (e) => {
+          if (!hasFiles(e)) return;
+          depth = Math.max(0, depth - 1);
+          if (depth === 0) setDropActive(false);
+        };
+        const onDrop = async (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          depth = 0;
+          setDropActive(false);
+          // Read the list now: the browser empties it once this handler returns.
+          const files = Array.from(e.dataTransfer.files || []);
+          for (const file of files) {
+            try {
+              const bytes = new Uint8Array(await file.arrayBuffer());
+              await importBytesRef.current(file.name, bytes);
+            } catch (err) {
+              showToast('Could not read ' + file.name + '.');
+            }
+          }
+        };
+        window.addEventListener('dragenter', onDragEnter);
+        window.addEventListener('dragover', onDragOver);
+        window.addEventListener('dragleave', onDragLeave);
+        window.addEventListener('drop', onDrop);
+        return () => {
+          window.removeEventListener('dragenter', onDragEnter);
+          window.removeEventListener('dragover', onDragOver);
+          window.removeEventListener('dragleave', onDragLeave);
+          window.removeEventListener('drop', onDrop);
+        };
+      }, [showToast]);
 
       const primaryPart = parts.find(p => p.id === selectedIds[selectedIds.length - 1]) || null;
 
@@ -4695,6 +4753,14 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       Download .STL
                     </button>
                   </div>
+                </div>
+              </div>
+            )}
+
+            {dropActive && (
+              <div data-testid="drop-overlay" className="fixed inset-0 z-[60] pointer-events-none flex items-center justify-center bg-sky-500/10 border-4 border-dashed border-sky-400/70">
+                <div className="px-5 py-3 rounded-2xl bg-slate-900/95 border border-sky-400 text-sky-100 text-sm font-semibold shadow-2xl">
+                  Drop an STL, 3MF or OBJ file to import it
                 </div>
               </div>
             )}
