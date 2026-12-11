@@ -43,7 +43,7 @@ export const config = {
     ui: 'bdd',
     timeout: 180000,
   },
-  onPrepare() {
+  async onPrepare() {
     const mock = path.join(root, 'tests', 'ollama-mock.mjs');
     ollamaMock = spawn(process.execPath, [mock], {
       env: { ...process.env, PORT: '18114' },
