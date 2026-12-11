@@ -15,6 +15,9 @@ const driverBin = path.join(os.homedir(), '.cargo', 'bin', driverName);
 // cancels the real dialog after screenshotting it, and the file still lands here.
 const exportDir = path.join(os.homedir(), 'snappart-export');
 
+// Both routes are set because it is not certain which one the driver passes on.
+process.env.SNAPPART_TEST_EXPORT_DIR = exportDir;
+
 let tauriDriver;
 let closed = false;
 

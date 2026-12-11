@@ -195,10 +195,15 @@ struct SaveGrant {
     path: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
-// CI-only: `--snappart-test-export-dir <dir>` lets the packaged-app test finish a
+// CI-only: `--snappart-test-export-dir <dir>` (or SNAPPART_TEST_EXPORT_DIR) lets the packaged-app test finish a
 // save when its helper cancels the real dialog after taking a screenshot of it.
 // It only applies when the dialog was cancelled, and it only writes inside <dir>.
 fn test_export_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("SNAPPART_TEST_EXPORT_DIR") {
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir));
+        }
+    }
     let mut args = std::env::args();
     while let Some(arg) = args.next() {
         if arg == "--snappart-test-export-dir" {
