@@ -3,10 +3,19 @@
   var errors = [];
   window.__snappartErrors = errors;
 
-  var dismissed = false;
+  // Messages that were on screen when the person pressed Dismiss. The same error
+  // repeating stays quiet, but a different serious error opens the overlay again.
+  var dismissedKeys = {};
+  var shownKeys = [];
+  var MAX_SHOWN = 12;
+
+  function keyOf(text) {
+    return String(text).split('\n')[0].slice(0, 300);
+  }
 
   function dismiss() {
-    dismissed = true;
+    for (var i = 0; i < shownKeys.length; i++) dismissedKeys[shownKeys[i]] = true;
+    shownKeys = [];
     var el = document.getElementById('snappart-boot-error');
     if (el && el.parentNode) el.parentNode.removeChild(el);
   }
@@ -42,10 +51,15 @@
   }
 
   // The overlay covers the whole window, so it can always be closed. Closing it
-  // keeps it closed for the rest of the session. Every error is still recorded in
-  // window.__snappartErrors and written to the boot log.
+  // silences only the messages that were showing. A different serious error opens
+  // it again. Every error is still recorded in window.__snappartErrors and written
+  // to the boot log.
   function show(text) {
-    if (dismissed) return;
+    var key = keyOf(text);
+    if (dismissedKeys[key]) return;
+    if (shownKeys.indexOf(key) >= 0) return;
+    if (shownKeys.length >= MAX_SHOWN) return;
+    shownKeys.push(key);
     var el = document.getElementById('snappart-boot-error');
     if (!el) {
       el = document.createElement('div');
@@ -184,7 +198,9 @@
           ' errors=' + errors.length;
         // Only cover the window when the app really did not start. If it is up and
         // an earlier error was merely recorded, just log the summary.
-        if (!up) show(summary);
+        if (!up) {
+          show('SnapPart 3D could not finish starting. Close and reopen the app. If this keeps happening, choose Copy details and send them to support.\n' + summary);
+        }
         report('error', summary);
         return;
       }

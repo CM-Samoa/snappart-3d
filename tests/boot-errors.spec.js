@@ -52,13 +52,23 @@ test('an uncaught error opens the overlay and it can be dismissed', async ({ pag
   await page.locator('#snappart-boot-error-dismiss').click();
   await expect(overlay(page)).toHaveCount(0);
 
-  // A later failure is still recorded, and the window stays usable.
+  // The same error repeating stays quiet after Dismiss.
+  await page.evaluate(() => {
+    window.dispatchEvent(new ErrorEvent('error', { message: 'a real uncaught failure', lineno: 1, colno: 1 }));
+  });
+  await expect(overlay(page)).toHaveCount(0);
+
+  // A different serious error opens the overlay again, showing only the new one.
   await page.evaluate(() => {
     window.dispatchEvent(new ErrorEvent('error', { message: 'a second uncaught failure', lineno: 1, colno: 1 }));
   });
-  await expect(overlay(page)).toHaveCount(0);
+  await expect(overlay(page)).toBeVisible();
+  await expect(overlay(page)).toContainText('a second uncaught failure');
+  await expect(overlay(page)).not.toContainText('a real uncaught failure');
   const recorded = await page.evaluate(() => window.__snappartErrors.join('\n'));
   expect(recorded).toContain('a second uncaught failure');
+  await page.locator('#snappart-boot-error-dismiss').click();
+  await expect(overlay(page)).toHaveCount(0);
   await page.getByTestId('tool-add').click();
   await expect(page.getByTestId('add-shape')).toBeVisible();
 });
@@ -74,6 +84,7 @@ test('the 30 second init check still reports an app that did not start', async (
   await ready(page);
   await runInitCheck(page, "document.querySelector('canvas').remove();");
   await expect(overlay(page)).toBeVisible();
+  await expect(overlay(page)).toContainText('could not finish starting');
   await expect(overlay(page)).toContainText('init timeout');
   await expect(overlay(page)).toContainText('canvas=0');
 });

@@ -358,6 +358,8 @@
 
       const [toastMsg, setToastMsg] = useState(null);
       const [dropActive, setDropActive] = useState(false);
+      // 'ok', 'unavailable' (WebGL could not start) or 'lost' (the GPU reset the context).
+      const [glStatus, setGlStatus] = useState('ok');
       const [snapHud, setSnapHud] = useState(null);
       const [showExportModal, setShowExportModal] = useState(false);
 
@@ -464,6 +466,7 @@
       const sceneRef = useRef(null);
       const cameraRef = useRef(null);
       const rendererRef = useRef(null);
+      const glLoseRef = useRef(null);
       const bedGroupRef = useRef(null);
       const partsGroupRef = useRef(null);
       const gizmoGroupRef = useRef(null);
@@ -1041,12 +1044,28 @@
         const startH = container.clientHeight || 600;
         const camera = new THREE.PerspectiveCamera(42, startW / startH, 0.5, 5000);
         let renderer;
+        const failGl = (err) => {
+          const detail = err && err.message ? String(err.message) : 'WebGL could not start';
+          setGlStatus('unavailable');
+          if (window.SnapPartBoot && window.SnapPartBoot.report) window.SnapPartBoot.report('error', 'webgl unavailable: ' + detail);
+        };
         try {
           renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
         } catch (err) {
+          // Retry once without antialiasing and the GPU preference, which is enough
+          // to start on some remote desktops and older drivers.
+          try {
+            renderer = new THREE.WebGLRenderer({ antialias: false });
+          } catch (second) {
+            failGl(second);
+            return;
+          }
+        }
+        if (!renderer.getContext()) {
+          failGl(null);
           return;
         }
-        if (!renderer.getContext()) return;
+        setGlStatus('ok');
         renderer.setSize(startW, startH);
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         renderer.shadowMap.enabled = true;
@@ -1084,29 +1103,49 @@
         updateCamera();
 
         let animId;
+        let contextLost = false;
         const animate = () => {
           animId = requestAnimationFrame(animate);
-          renderer.render(scene, camera);
+          if (!contextLost) renderer.render(scene, camera);
         };
         animate();
+        const onContextLost = (event) => {
+          // Without preventDefault the browser never restores the context.
+          event.preventDefault();
+          contextLost = true;
+          setGlStatus('lost');
+          if (window.SnapPartBoot && window.SnapPartBoot.report) window.SnapPartBoot.report('error', 'webgl context lost');
+        };
+        const onContextRestored = () => {
+          contextLost = false;
+          setGlStatus('ok');
+        };
+        glLoseRef.current = renderer.getContext().getExtension('WEBGL_lose_context');
+        renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
+        renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
 
         renderer.domElement.style.width = '100%';
         renderer.domElement.style.height = '100%';
         let resizeFrame = 0;
         let lastResizeW = 0;
         let lastResizeH = 0;
+        let lastRatio = 0;
         const handleResize = () => {
           if (resizeFrame) cancelAnimationFrame(resizeFrame);
           resizeFrame = requestAnimationFrame(() => {
             resizeFrame = 0;
             const width = container.clientWidth;
             const height = container.clientHeight;
-            if (!width || !height || (width === lastResizeW && height === lastResizeH)) return;
+            const ratio = Math.min(window.devicePixelRatio || 1, 2);
+            // Moving the window to a screen with a different scale changes the pixel
+            // ratio but not the size, so the ratio is part of the dedupe.
+            if (!width || !height || (width === lastResizeW && height === lastResizeH && ratio === lastRatio)) return;
             lastResizeW = width;
             lastResizeH = height;
+            lastRatio = ratio;
             camera.aspect = width / height;
             camera.updateProjectionMatrix();
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+            renderer.setPixelRatio(ratio);
             renderer.setSize(width, height, false);
           });
         };
@@ -1114,10 +1153,26 @@
         window.addEventListener('resize', handleResize);
         const resizeObserver = new ResizeObserver(handleResize);
         resizeObserver.observe(container);
+        // A resolution media query fires when the pixel ratio changes, for example
+        // when the window moves to another monitor or the display scale is changed.
+        let ratioQuery = null;
+        const watchRatio = () => {
+          if (ratioQuery) ratioQuery.removeEventListener('change', onRatioChange);
+          ratioQuery = window.matchMedia ? window.matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)') : null;
+          if (ratioQuery) ratioQuery.addEventListener('change', onRatioChange);
+        };
+        const onRatioChange = () => {
+          handleResize();
+          watchRatio();
+        };
+        watchRatio();
 
         return () => {
           cancelAnimationFrame(animId);
           keyLightRef.current = null;
+          renderer.domElement.removeEventListener('webglcontextlost', onContextLost, false);
+          renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored, false);
+          if (ratioQuery) ratioQuery.removeEventListener('change', onRatioChange);
           window.removeEventListener('resize', handleResize);
           resizeObserver.disconnect();
           scene.traverse((node) => {
@@ -3426,6 +3481,19 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         },
         clearParts: () => { setParts([]); setSelectedIds([]); },
         selectNone: () => setSelectedIds([]),
+        glStatus: () => glStatus,
+        loseContext: () => {
+          const ext = glLoseRef.current;
+          if (!ext) return false;
+          ext.loseContext();
+          return true;
+        },
+        restoreContext: () => {
+          const ext = glLoseRef.current;
+          if (!ext) return false;
+          ext.restoreContext();
+          return true;
+        },
         renderedStats: () => {
           const rootNode = partsGroupRef.current;
           if (!rootNode) return [];
@@ -3654,6 +3722,20 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
 
             {/* 3. 3D BUILD VIEWPORT */}
             <div ref={mountRef} data-testid="viewport" className="flex-1 h-full w-full relative cursor-grab active:cursor-grabbing">
+              {glStatus !== 'ok' && (
+                <div data-testid="gl-status" role="alert" className="absolute inset-0 flex items-center justify-center z-30 bg-slate-950/90">
+                  <div className="glass-panel border border-rose-500/60 rounded-2xl px-5 py-4 text-center max-w-md">
+                    <div className="text-sm font-semibold text-white">
+                      {glStatus === 'lost' ? 'The 3D view was interrupted' : '3D graphics are not available'}
+                    </div>
+                    <p className="text-xs text-slate-300 mt-1">
+                      {glStatus === 'lost'
+                        ? 'The graphics driver reset. The view will come back by itself in a moment. If it does not, close and reopen SnapPart 3D.'
+                        : 'SnapPart 3D could not start WebGL on this computer. Update your graphics driver, turn off any remote-desktop GPU limits, then restart the app.'}
+                    </p>
+                  </div>
+                </div>
+              )}
               {parts.length === 0 && (
                 <div data-testid="empty-hint" className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
                   <div className="glass-panel border border-slate-700 rounded-2xl px-5 py-4 text-center max-w-sm">
