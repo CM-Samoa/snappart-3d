@@ -73,12 +73,37 @@ fn key_clear(account: String) -> Result<(), String> {
     delete_secret(&account)
 }
 
+#[tauri::command]
+fn boot_report(kind: String, message: String) -> Result<(), String> {
+    let Some(path) = std::env::var_os("SNAPPART_BOOT_LOG") else {
+        return Ok(());
+    };
+    if kind.len() > 40 || message.len() > 4000 {
+        return Err("Could not write the boot log.".to_string());
+    }
+    let line_kind: String = kind
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .collect();
+    if line_kind.is_empty() {
+        return Err("Could not write the boot log.".to_string());
+    }
+    let flat = message.replace('\n', " ").replace('\r', " ").replace('\t', " ");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|_| "Could not write the boot log.".to_string())?;
+    use std::io::Write;
+    writeln!(file, "{line_kind}\t{flat}").map_err(|_| "Could not write the boot log.".to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_http::init())
-        .invoke_handler(tauri::generate_handler![key_set, key_get, key_clear])
+        .invoke_handler(tauri::generate_handler![key_set, key_get, key_clear, boot_report])
         .run(tauri::generate_context!())
         .expect("error while running SnapPart 3D");
 }

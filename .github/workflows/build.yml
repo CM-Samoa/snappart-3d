@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag, for example v0.1.0'
+        description: 'Release tag, for example v0.1.1'
         required: true
         type: string
 
@@ -34,11 +34,63 @@ jobs:
       - run: python3 -m pip install trimesh numpy networkx lxml
       - run: npx playwright install --with-deps chromium
       - run: npm test
-      - run: npm run build
       - run: npm run check
 
-  release:
+  windows-smoke:
+    name: Packaged app (Windows)
+    runs-on: windows-latest
     needs: test
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Install packaged-app test runner
+        working-directory: e2e
+        run: npm ci
+      - name: Install Edge WebDriver
+        run: |
+          cargo install --git https://github.com/chippers/msedgedriver-tool
+          & "$HOME/.cargo/bin/msedgedriver-tool.exe"
+          $PWD.Path >> $env:GITHUB_PATH
+      - name: Install tauri-driver
+        run: cargo install tauri-driver --locked
+      - name: Build the release executable
+        run: npx tauri build
+      - name: Assert the toolbar and bed render
+        working-directory: e2e
+        run: npm test
+
+  macos-smoke:
+    name: Packaged app (macOS)
+    runs-on: macos-latest
+    needs: test
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Build the packaged app
+        run: npx tauri build
+      - name: Assert the window renders
+        run: bash tests/packaged-macos.sh
+
+  release:
+    needs: [test, windows-smoke, macos-smoke]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
@@ -70,12 +122,18 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
           releaseBody: |
-            SnapPart 3D desktop build.
+            SnapPart 3D 0.1.1. Version 0.1.0 opened a blank window because the packaged content-security policy blocked the in-browser script compiler. This build compiles the interface ahead of time.
 
             The build plate starts empty. Import reads binary and ASCII STL, 3MF (including several objects, components, transforms, and units), and OBJ. Export writes millimeter Z-up STL and a 3MF package that includes holes, pockets, shells, and edge breaks in the mesh.
 
             The AI panel defaults to local Ollama and can also use another Ollama server, OpenAI, Gemini, OpenRouter, Groq, LM Studio, a custom OpenAI-compatible endpoint, or Anthropic. Keys stay on this computer.
 
             These installers are not code-signed.
-            Windows SmartScreen: choose More info, then Run anyway.
+
+            Windows SmartScreen: if you see More info, choose Run anyway. If the only choice is Don't run, unblock the download and open it again:
+
+            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.1_x64-setup.exe"`
+
+            Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
+
             macOS: right-click the app and choose Open, or run `xattr -dr com.apple.quarantine "/Applications/SnapPart 3D.app"`.

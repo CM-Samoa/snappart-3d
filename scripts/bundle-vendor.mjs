@@ -11,6 +11,9 @@ await build({
   outfile: 'public/vendor/manifold-bundle.js',
   loader: { '.wasm': 'binary' },
   alias: { module: './src/node-module-stub.js' },
+  define: {
+    'import.meta.url': '"https://tauri.localhost/vendor/manifold-bundle.js"',
+  },
   logLevel: 'info',
 });
 

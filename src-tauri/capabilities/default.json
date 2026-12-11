@@ -5,6 +5,10 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "allow-key-set",
+    "allow-key-get",
+    "allow-key-clear",
+    "allow-boot-report",
     "dialog:allow-open",
     "dialog:allow-save",
     "fs:allow-read-file",

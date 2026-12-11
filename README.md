@@ -4,14 +4,14 @@
 
 SnapPart 3D is a beginner-friendly snap-together 3D modeler for 3D printing. Drop shapes on a build plate, snap them together, cut and resize them, and export STL or 3MF. An optional AI panel can edit the selected part. It talks to local [Ollama](https://ollama.com) by default, and it can also use other providers.
 
-Version 0.1.0 is an unsigned desktop app for Windows and macOS, licensed under Apache-2.0.
+Version 0.1.1 is an unsigned desktop app for Windows and macOS, licensed under Apache-2.0. Version 0.1.0 opens a blank window. Use 0.1.1.
 
 ## Download
 
 Installers are on the [Releases](https://github.com/CM-Samoa/snappart-3d/releases) page.
 
-- Windows: [SnapPart.3D_0.1.0_x64-setup.exe](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.0/SnapPart.3D_0.1.0_x64-setup.exe) (NSIS) and [SnapPart.3D_0.1.0_x64_en-US.msi](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.0/SnapPart.3D_0.1.0_x64_en-US.msi)
-- macOS: [SnapPart.3D_0.1.0_universal.dmg](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.0/SnapPart.3D_0.1.0_universal.dmg)
+- Windows: [SnapPart.3D_0.1.1_x64-setup.exe](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.1/SnapPart.3D_0.1.1_x64-setup.exe) (NSIS) and [SnapPart.3D_0.1.1_x64_en-US.msi](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.1/SnapPart.3D_0.1.1_x64_en-US.msi)
+- macOS: [SnapPart.3D_0.1.1_universal.dmg](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.1/SnapPart.3D_0.1.1_universal.dmg)
 
 The build plate starts empty. The grid and the printer bed stay visible.
 
@@ -19,9 +19,19 @@ The build plate starts empty. The grid and the printer bed stay visible.
 
 These builds are not code-signed. The operating system will warn you.
 
-**Windows SmartScreen:** choose **More info**, then **Run anyway**.
+**Windows SmartScreen.** If the dialog has **More info**, choose that, then **Run anyway**.
 
-**macOS:** right-click the app and choose **Open**, or clear quarantine after you copy it to Applications:
+If the only choice is **Don't run**, the download still has the Mark of the Web. Unblock the installer, then open it again:
+
+```powershell
+Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.1_x64-setup.exe"
+```
+
+The same checkbox is in the file's Properties window: tick **Unblock**, then **Apply**. Unblocking removes the zone mark. It does not satisfy Smart App Control.
+
+**Smart App Control.** When Smart App Control is On, Windows can block an unsigned installer and show no **Run anyway** button. `Unblock-File` does not override that. Turning Smart App Control off is a one-way change in Windows Security unless the PC is still in evaluation mode, and turning it back on later can require a reinstall. Leave it On if you can.
+
+**macOS.** Right-click the app and choose **Open**. Or, after you copy it to Applications:
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/SnapPart 3D.app"
@@ -65,7 +75,7 @@ In a browser, some providers block cross-origin calls. The desktop app sends tho
 
 ## Run it in a browser
 
-The same `index.html` works when you open it from disk, and when you use the dev server:
+The interface is compiled when you build. After `npm run build`, open `dist/index.html` from disk, or use the dev server:
 
 ```bash
 npm ci

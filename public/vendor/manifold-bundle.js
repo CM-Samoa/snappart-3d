@@ -41,9 +41,8 @@
   });
 
   // node_modules/manifold-3d/manifold.js
-  var import_meta = {};
-  var Module = (() => {
-    var _scriptDir = import_meta.url;
+  var Module = /* @__PURE__ */ (() => {
+    var _scriptDir = "https://tauri.localhost/vendor/manifold-bundle.js";
     return async function(moduleArg = {}) {
       var Module2 = moduleArg;
       var readyPromiseResolve, readyPromiseReject;
@@ -571,13 +570,13 @@
       var read_, readAsync, readBinary, setWindowTitle;
       if (ENVIRONMENT_IS_NODE) {
         const { createRequire: createRequire2 } = await Promise.resolve().then(() => (init_node_module_stub(), node_module_stub_exports));
-        var require2 = createRequire2(import_meta.url);
+        var require2 = createRequire2("https://tauri.localhost/vendor/manifold-bundle.js");
         var fs = require2("fs");
         var nodePath = require2("path");
         if (ENVIRONMENT_IS_WORKER) {
           scriptDirectory = nodePath.dirname(scriptDirectory) + "/";
         } else {
-          scriptDirectory = require2("url").fileURLToPath(new URL("./", import_meta.url));
+          scriptDirectory = require2("url").fileURLToPath(new URL("./", "https://tauri.localhost/vendor/manifold-bundle.js"));
         }
         read_ = (filename, binary) => {
           filename = isFileURI(filename) ? new URL(filename) : nodePath.normalize(filename);
@@ -782,7 +781,7 @@
           wasmBinaryFile = locateFile(wasmBinaryFile);
         }
       } else {
-        wasmBinaryFile = new URL("manifold.wasm", import_meta.url).href;
+        wasmBinaryFile = new URL("manifold.wasm", "https://tauri.localhost/vendor/manifold-bundle.js").href;
       }
       function getBinarySync(file) {
         if (file == wasmBinaryFile && wasmBinary) {
