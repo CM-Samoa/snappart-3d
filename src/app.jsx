@@ -56,37 +56,133 @@
       }
     };
 
-    // Clearance: ISO 273. Nuts: ISO 4032. Metric pitch: ISO 261. Inch: ASME B1.1 and ASME B18.2.8.
-    const FASTENERS = {
-      M1: { major: 1, coarse: 0.25, fine: 0.2, close: 1.1, normal: 1.2, loose: 1.3, nutAF: 2.5, nutT: 0.8 },
-      M2: { major: 2, coarse: 0.4, fine: 0.25, close: 2.2, normal: 2.4, loose: 2.6, nutAF: 4, nutT: 1.6 },
-      M3: { major: 3, coarse: 0.5, fine: 0.35, close: 3.2, normal: 3.4, loose: 3.6, nutAF: 5.5, nutT: 2.4 },
-      M4: { major: 4, coarse: 0.7, fine: 0.5, close: 4.3, normal: 4.5, loose: 4.8, nutAF: 7, nutT: 3.2 },
-      M5: { major: 5, coarse: 0.8, fine: 0.5, close: 5.3, normal: 5.5, loose: 5.8, nutAF: 8, nutT: 4.7 },
-      M6: { major: 6, coarse: 1, fine: 0.75, close: 6.4, normal: 6.6, loose: 7, nutAF: 10, nutT: 5.2 },
-      M8: { major: 8, coarse: 1.25, fine: 1, close: 8.4, normal: 9, loose: 10, nutAF: 13, nutT: 6.8 },
-      M10: { major: 10, coarse: 1.5, fine: 1.25, close: 10.5, normal: 11, loose: 12, nutAF: 16, nutT: 8.4 },
-      M12: { major: 12, coarse: 1.75, fine: 1.5, close: 13, normal: 13.5, loose: 14.5, nutAF: 18, nutT: 10.8 },
-      M14: { major: 14, coarse: 2, fine: 1.5, close: 15, normal: 15.5, loose: 16.5, nutAF: 21, nutT: 12.8 },
-      '#4': { major: 2.845, coarse: 0.635, fine: 0.577, close: 3.0, normal: 3.3, loose: 3.6, nutAF: 6.35, nutT: 2.2 },
-      '#8': { major: 4.166, coarse: 0.794, fine: 0.706, close: 4.4, normal: 4.8, loose: 5.2, nutAF: 8.7, nutT: 3.5 },
-      '#12': { major: 5.486, coarse: 0.794, fine: 0.794, close: 5.7, normal: 6.1, loose: 6.6, nutAF: 11.1, nutT: 4.6 },
-      '1/4': { major: 6.35, coarse: 1.27, fine: 0.907, close: 6.6, normal: 7.1, loose: 7.6, nutAF: 11.1, nutT: 5.3 },
-      '5/16': { major: 7.938, coarse: 1.411, fine: 1.058, close: 8.3, normal: 8.7, loose: 9.4, nutAF: 12.7, nutT: 6.6 },
-      '3/8': { major: 9.525, coarse: 1.588, fine: 1.058, close: 9.9, normal: 10.3, loose: 11.1, nutAF: 14.3, nutT: 7.9 },
-      '1/2': { major: 12.7, coarse: 1.954, fine: 1.27, close: 13.1, normal: 13.5, loose: 14.3, nutAF: 19.1, nutT: 10.7 },
-      '5/8': { major: 15.875, coarse: 2.309, fine: 1.411, close: 16.3, normal: 16.7, loose: 17.5, nutAF: 23.8, nutT: 13.5 }
-    };
-    const HOLE_PRESET_DIAMS = {
-      M3: 3.4, M4: 4.5, M5: 5.5, M6: 6.6, '1/4': 7.1
-    };
-    function fastenerHole(id, fit, pitch) {
-      const row = FASTENERS[id];
-      if (!row) return null;
-      const pitchMm = pitch === 'fine' ? row.fine : row.coarse;
-      const clearance = row[fit] || row.normal;
-      const minor = +(row.major - 1.082532 * pitchMm).toFixed(3);
-      return { diameter: clearance, tap: minor, pitch: pitchMm, nutAF: row.nutAF, nutT: row.nutT, major: row.major };
+    // Fastener sizes live in one table: public/vendor/snappart-fasteners.js.
+    const FAST = window.SnapPartFasteners;
+    const FASTENER_IDS = FAST.TABLE.map((row) => row.id);
+
+    // Which way a hole goes. 'normal' bores straight into the clicked face; x, y and z bore along that axis from the clicked side.
+    function holeDirectionOf(params, part) {
+      const n = params.faceNormal || [0, 1, 0];
+      const origin = params.origin || [0, part ? part.h : 0, 0];
+      const axes = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+      const a = axes[params.axis];
+      if (!a) {
+        const len = Math.hypot(n[0], n[1], n[2]) || 1;
+        return [-n[0] / len, -n[1] / len, -n[2] / len];
+      }
+      const dot = n[0] * a[0] + n[1] * a[1] + n[2] * a[2];
+      let sign;
+      if (Math.abs(dot) > 0.2) sign = dot > 0 ? -1 : 1;
+      else {
+        const c = [0, part ? part.h / 2 : 0, 0];
+        const toward = (c[0] - origin[0]) * a[0] + (c[1] - origin[1]) * a[1] + (c[2] - origin[2]) * a[2];
+        sign = toward >= 0 ? 1 : -1;
+      }
+      return [a[0] * sign, a[1] * sign, a[2] * sign];
+    }
+
+    // Sizes that follow the chosen fastener until the person edits them.
+    function fastenerDefaults(id, fit, series) {
+      const row = FAST.BY_ID[id];
+      if (!row) return {};
+      const spec = FAST.spec(id, fit, series);
+      const pocket = FAST.pocketSizes(row, 0.2);
+      return {
+        diameter: +spec.diameter.toFixed(2),
+        pitch: spec.pitch,
+        threadDepth: +(row.major * 2).toFixed(1),
+        cbDia: pocket.counterboreDia, cbDepth: pocket.counterboreDepth,
+        csDia: pocket.countersinkDia, csAngle: row.flatAngle,
+        nutAcross: pocket.hexAF, nutDepth: pocket.nutDepth,
+      };
+    }
+
+    // Where a click or drag landed on a part, as a hole origin (part-local) and the face normal there.
+    function holePickFromHit(part, hit) {
+      const local = window.SnapPartMesh.worldToLocal(part, hit.point);
+      let normal = [0, 1, 0];
+      if (hit.face && hit.face.normal) {
+        const nw = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+        const nl = window.SnapPartMesh.rotateXYZInverse(nw.x, nw.y, nw.z, part.rx, part.ry, part.rz);
+        const len = Math.hypot(nl[0], nl[1], nl[2]) || 1;
+        normal = [nl[0] / len, nl[1] / len, nl[2] / len];
+      }
+      return { partId: part.id, origin: local.map((v) => +v.toFixed(2)), faceNormal: normal };
+    }
+
+    // Live preview of the hole in the 3D view: bore, thread, head recess and nut pocket, placed on the part.
+    function buildHolePreview(hp, part, origin, dir, line) {
+      const pivot = new THREE.Group();
+      pivot.position.set(part.x, (part.y || 0) + part.h / 2, part.z);
+      pivot.rotation.set(THREE.MathUtils.degToRad(part.rx || 0), THREE.MathUtils.degToRad(part.ry || 0), THREE.MathUtils.degToRad(part.rz || 0), 'XYZ');
+      const inner = new THREE.Group();
+      inner.position.set(0, -part.h / 2, 0);
+      pivot.add(inner);
+      const z = new THREE.Vector3(dir[0], dir[1], dir[2]).normalize();
+      const helper = Math.abs(z.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      const x = new THREE.Vector3().crossVectors(helper, z).normalize();
+      const y = new THREE.Vector3().crossVectors(z, x);
+      const tIn = line ? line.tMin : 0;
+      const thickness = line ? line.thickness : part.h;
+      const entry = new THREE.Vector3(origin[0], origin[1], origin[2]).addScaledVector(z, tIn);
+      const drill = new THREE.Group();
+      drill.matrixAutoUpdate = false;
+      drill.matrix.makeBasis(x, y, z);
+      drill.matrix.setPosition(entry);
+      inner.add(drill);
+
+      const soft = (color, opacity) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false });
+      const along = (rBack, rFront, z0, z1, segs, material, spin) => {
+        const geo = new THREE.CylinderGeometry(rFront, rBack, Math.max(0.01, z1 - z0), segs || 40);
+        geo.rotateX(Math.PI / 2);
+        if (spin) geo.rotateZ(spin);
+        const mesh = new THREE.Mesh(geo, material);
+        mesh.position.z = (z0 + z1) / 2;
+        mesh.renderOrder = 20;
+        return mesh;
+      };
+      const R = Math.max(0.3, hp.diameter / 2);
+      const blind = hp.type === 'blind';
+      const depth = blind ? Math.max(0.5, Math.min(hp.depth || 5, thickness)) : thickness;
+      const sides = hp.shape === 'polygon' ? Math.max(3, Math.min(12, hp.sides || 6)) : 40;
+      drill.add(along(R, R, -0.4, depth, sides, soft(0xf43f5e, 0.55)));
+      if (hp.fit === 'thread' && hp.preset !== 'custom' && FAST.BY_ID[hp.preset]) {
+        const row = FAST.BY_ID[hp.preset];
+        const td = Math.min(depth, hp.threadDepth || depth);
+        drill.add(along(row.major / 2, row.major / 2, 0, td, 40, soft(0xfda4af, 0.28)));
+      }
+      if (hp.head === 'counterbore') {
+        drill.add(along(hp.cbDia / 2, hp.cbDia / 2, -0.4, Math.min(hp.cbDepth, thickness), 40, soft(0xfb923c, 0.4)));
+      } else if (hp.head === 'countersink' && hp.csDia > hp.diameter) {
+        const half = (hp.csAngle || 90) / 2 * Math.PI / 180;
+        const cone = Math.min(thickness, (hp.csDia / 2 - R) / Math.tan(half));
+        drill.add(along(hp.csDia / 2, R, 0, cone, 40, soft(0xfb923c, 0.4)));
+      }
+      if (hp.nut) {
+        const nd = Math.min(hp.nutDepth, thickness);
+        const z0 = hp.nutSide === 'exit' ? thickness - nd : -0.4;
+        const z1 = hp.nutSide === 'exit' ? thickness + 0.4 : nd;
+        let pocket;
+        if (hp.nutShape === 'square') {
+          pocket = new THREE.Mesh(new THREE.BoxGeometry(hp.nutAcross, hp.nutAcross, z1 - z0), soft(0x38bdf8, 0.4));
+          pocket.position.z = (z0 + z1) / 2;
+          pocket.renderOrder = 20;
+        } else {
+          const rc = hp.nutAcross / Math.cos(Math.PI / 6) / 2;
+          pocket = along(rc, rc, z0, z1, 6, soft(0x38bdf8, 0.4), Math.PI / 2);
+        }
+        if (hp.nutRot) pocket.rotation.z = THREE.MathUtils.degToRad(hp.nutRot);
+        drill.add(pocket);
+      }
+      const knob = new THREE.Mesh(new THREE.SphereGeometry(Math.max(1.6, R * 0.6), 14, 14), new THREE.MeshBasicMaterial({ color: 0xfbbf24, depthTest: false }));
+      knob.renderOrder = 30;
+      knob.userData = { handleType: 'holeMove' };
+      drill.add(knob);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(R + 1.8, 0.7, 10, 32), new THREE.MeshBasicMaterial({ color: 0xfda4af, depthTest: false }));
+      ring.renderOrder = 30;
+      ring.userData = { handleType: 'holeResize' };
+      drill.add(ring);
+      return { group: pivot, handles: [knob, ring] };
     }
 
     const TOOL_BANNERS = {
@@ -396,13 +492,25 @@
       });
 
       // Hole & Mount Tool
-      const [holeParams, setHoleParams] = useState({
+      const [holeParams, setHoleParams] = useState(() => ({
         type: 'through',
+        depth: 8,
         preset: 'M4',
-        diameter: 4.2,
-        offsetX: 0,
-        offsetZ: 0
-      });
+        fit: 'normal',
+        series: 'coarse',
+        shape: 'round',
+        sides: 6,
+        head: 'none',
+        nut: false,
+        nutShape: 'hex',
+        nutSide: 'exit',
+        nutRot: 0,
+        axis: 'normal',
+        partId: null,
+        origin: null,
+        faceNormal: [0, 1, 0],
+        ...fastenerDefaults('M4', 'normal', 'coarse'),
+      }));
 
       // Indent / Pocket Dip Tool
       const [indentParams, setIndentParams] = useState({
@@ -1610,7 +1718,7 @@
           });
 
           if (!usedSolid) part.features.forEach(feat => {
-            const diam = feat.diameter || HOLE_PRESET_DIAMS[feat.preset] || 4.2;
+            const diam = feat.diameter || 4.2;
             const cx = Math.max(-part.w / 2 + diam / 2 + 1, Math.min(part.w / 2 - diam / 2 - 1, feat.offsetX || 0));
             const cz = Math.max(-part.d / 2 + diam / 2 + 1, Math.min(part.d / 2 - diam / 2 - 1, feat.offsetZ || 0));
 
@@ -1843,30 +1951,15 @@
           }
         }
 
-        // 3. HOLE & MOUNT TOOL
+        // 3. HOLE & MOUNT TOOL: live preview of the whole hole, drag the amber ball over the part to move it
         if (activeTool === 'hole') {
-          const diam = holeParams.diameter;
-          const hx = target.x + Math.max(-target.w / 2 + diam / 2 + 1, Math.min(target.w / 2 - diam / 2 - 1, holeParams.offsetX));
-          const hz = target.z + Math.max(-target.d / 2 + diam / 2 + 1, Math.min(target.d / 2 - diam / 2 - 1, holeParams.offsetZ));
-
-          const cyl = new THREE.Mesh(
-            new THREE.CylinderGeometry(diam / 2, diam / 2, target.h + 6, 28),
-            new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.72 })
-          );
-          cyl.position.set(hx, centerY + 2, hz);
-          cyl.userData = { handleType: 'holeMove' };
-          gizmoGroup.add(cyl);
-          gizmoHandlesRef.current.push(cyl);
-
-          const sizeRing = new THREE.Mesh(
-            new THREE.TorusGeometry(diam / 2 + 1.8, 0.9, 12, 32),
-            new THREE.MeshBasicMaterial({ color: 0xfda4af })
-          );
-          sizeRing.rotation.x = Math.PI / 2;
-          sizeRing.position.set(hx, baseY + target.h + 1.2, hz);
-          sizeRing.userData = { handleType: 'holeResize' };
-          gizmoGroup.add(sizeRing);
-          gizmoHandlesRef.current.push(sizeRing);
+          const hp = holeParams.partId === target.id && holeParams.origin ? holeParams : { ...holeParams, origin: [0, target.h, 0], faceNormal: [0, 1, 0] };
+          const dir = holeDirectionOf(hp, target);
+          let line = null;
+          try { line = window.SnapPartMesh.holeLine(target, hp.origin, dir); } catch (err) { line = null; }
+          const built = buildHolePreview(hp, target, hp.origin, dir, line);
+          gizmoGroup.add(built.group);
+          built.handles.forEach((h) => gizmoHandlesRef.current.push(h));
         }
 
         // 3B. INDENT / POCKET DIP TOOL: Live Pocket Preview + Widen, Lengthen & Deepen Handles
@@ -2090,14 +2183,8 @@
               if (s.activeTool === 'hole') {
                 const target = s.parts.find(p => p.id === hitId);
                 if (target) {
-                  const pt = hits[0].point;
-                  const local = window.SnapPartMesh.worldToLocal(target, pt);
                   setSelectedIds([hitId]);
-                  setHoleParams(prev => ({
-                    ...prev,
-                    offsetX: +local[0].toFixed(1),
-                    offsetZ: +local[2].toFixed(1)
-                  }));
+                  setHoleParams(prev => ({ ...prev, ...holePickFromHit(target, hits[0]) }));
                   return;
                 }
               }
@@ -2317,13 +2404,14 @@
                 planeStretchDelta: +Math.max(2, Math.min(180, prev.planeStretchDelta + delta)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'holeMove') {
-              const maxX = target.w / 2 - s.holeParams.diameter / 2 - 1;
-              const maxZ = target.d / 2 - s.holeParams.diameter / 2 - 1;
-              setHoleParams(prev => ({
-                ...prev,
-                offsetX: +Math.max(-maxX, Math.min(maxX, prev.offsetX + dx * 0.35)).toFixed(1),
-                offsetZ: +Math.max(-maxZ, Math.min(maxZ, prev.offsetZ + dy * 0.35)).toFixed(1)
-              }));
+              getNDC(e.clientX, e.clientY);
+              raycaster.setFromCamera(pointer, cameraRef.current);
+              const over = raycaster.intersectObjects(partsGroupRef.current.children, true).find((h) => {
+                let o = h.object;
+                while (o && !o.userData.partId) o = o.parent;
+                return o && o.userData.partId === target.id;
+              });
+              if (over) setHoleParams(prev => ({ ...prev, ...holePickFromHit(target, over) }));
             } else if (activeHandle.handleType === 'holeResize') {
               const maxD = Math.min(target.w, target.d) - 4;
               setHoleParams(prev => ({
@@ -2665,14 +2753,43 @@
         showToast(isHoriz ? 'Split horizontally into two solids' : 'Split vertically into two solids');
       };
 
+      const holeFeatureFrom = (hp, part) => {
+        const placed = hp.partId === part.id && hp.origin;
+        const origin = placed ? hp.origin : [0, part.h, 0];
+        const params = placed ? hp : { ...hp, faceNormal: [0, 1, 0] };
+        const dir = holeDirectionOf(params, part);
+        const row = FAST.BY_ID[hp.preset];
+        const threaded = !!row && hp.fit === 'thread' && hp.shape !== 'polygon';
+        const feat = {
+          type: hp.type === 'blind' ? 'blind' : 'through',
+          diameter: +hp.diameter,
+          origin: origin.map((v) => +v),
+          dir: dir.map((v) => +v.toFixed(5)),
+          preset: hp.preset,
+          fit: hp.fit,
+        };
+        if (feat.type === 'blind') feat.depth = +hp.depth;
+        if (hp.shape && hp.shape !== 'round') { feat.shape = hp.shape; feat.sides = hp.sides; }
+        if (threaded) {
+          feat.thread = { pitch: +hp.pitch, major: row.major, minor: +(row.major - 1.082532 * hp.pitch).toFixed(3), depth: +hp.threadDepth };
+          feat.diameter = feat.thread.minor;
+        }
+        if (hp.head === 'counterbore') feat.head = { kind: 'counterbore', dia: +hp.cbDia, depth: +hp.cbDepth };
+        else if (hp.head === 'countersink') feat.head = { kind: 'countersink', dia: +hp.csDia, angle: +hp.csAngle };
+        if (hp.nut) feat.nut = { shape: hp.nutShape, across: +hp.nutAcross, depth: +hp.nutDepth, side: hp.nutSide, rot: +hp.nutRot || 0 };
+        return feat;
+      };
+
       const applyHoleFeature = () => {
         if (!primaryPart) return;
+        const feat = holeFeatureFrom(holeParams, primaryPart);
         pushUndo('Hole', '◎');
         setParts(prev => prev.map(p => p.id === primaryPart.id ? {
           ...p,
-          features: [...p.features, { ...holeParams }]
+          features: [...p.features, feat]
         } : p));
-        showToast(`Applied ${holeParams.diameter.toFixed(1)} mm ${holeParams.type}`);
+        const where = feat.dir[1] < -0.9 ? 'down' : feat.dir[1] > 0.9 ? 'up' : Math.abs(feat.dir[0]) > 0.9 ? 'along X' : Math.abs(feat.dir[2]) > 0.9 ? 'along Z' : 'at an angle';
+        showToast(`Applied ${feat.diameter.toFixed(1)} mm ${feat.thread ? 'threaded ' : ''}${feat.type} hole ${where}`);
       };
 
       const applyIndentFeature = () => {
@@ -2737,11 +2854,22 @@
           name: `${primaryPart.name} (${axis ? 'Mirror ' + axis.toUpperCase() : 'Copy'})`,
           x: axis === 'x' ? primaryPart.x + primaryPart.w + 14 : primaryPart.x + 18,
           z: axis === 'z' ? primaryPart.z + primaryPart.d + 14 : primaryPart.z + 18,
-          features: (primaryPart.features || []).map(f => ({
-            ...f,
-            offsetX: axis === 'x' ? -f.offsetX : f.offsetX,
-            offsetZ: axis === 'z' ? -f.offsetZ : f.offsetZ
-          })),
+          features: (primaryPart.features || []).map(f => {
+            if (f.origin) {
+              const flip = axis === 'x' ? 0 : axis === 'z' ? 2 : -1;
+              if (flip < 0) return { ...f, origin: f.origin.slice(), dir: f.dir.slice() };
+              const origin = f.origin.slice();
+              const dir = f.dir.slice();
+              origin[flip] = -origin[flip];
+              dir[flip] = -dir[flip];
+              return { ...f, origin, dir };
+            }
+            return {
+              ...f,
+              offsetX: axis === 'x' ? -f.offsetX : f.offsetX,
+              offsetZ: axis === 'z' ? -f.offsetZ : f.offsetZ
+            };
+          }),
           indents: (primaryPart.indents || []).map(ind => ({
             ...ind,
             offsetX: axis === 'x' ? -ind.offsetX : ind.offsetX,
@@ -3590,6 +3718,15 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         },
         clearParts: () => { setParts([]); setSelectedIds([]); },
         selectNone: () => setSelectedIds([]),
+        // Screen position (client pixels) of a point given in a part's own coordinates. Used by tests to click a chosen face.
+        screenPointOfPart: (index, local) => {
+          const part = stateRef.current.parts[index];
+          if (!part) return null;
+          const r = window.SnapPartMesh.rotateXYZ(local[0], local[1] - part.h / 2, local[2], part.rx, part.ry, part.rz);
+          const v = new THREE.Vector3(r[0] + (part.x || 0), r[1] + (part.y || 0) + part.h / 2, r[2] + (part.z || 0)).project(cameraRef.current);
+          const rect = mountRef.current.getBoundingClientRect();
+          return { x: (v.x * 0.5 + 0.5) * rect.width + rect.left, y: (-v.y * 0.5 + 0.5) * rect.height + rect.top };
+        },
         setCameraAngles: (angles) => {
           const c = camStateRef.current;
           if (angles.phi != null) c.phi = angles.phi;
@@ -4429,123 +4566,197 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 )}
 
                 {/* HOLE & MOUNT TOOL */}
-                {activeTool === 'hole' && primaryPart && (
+                {activeTool === 'hole' && primaryPart && (() => {
+                  const hp = holeParams;
+                  const placed = hp.partId === primaryPart.id && hp.origin;
+                  const origin = placed ? hp.origin : [0, primaryPart.h, 0];
+                  const dir = holeDirectionOf(placed ? hp : { ...hp, faceNormal: [0, 1, 0] }, primaryPart);
+                  let line = null;
+                  try { line = window.SnapPartMesh.holeLine(primaryPart, origin, dir); } catch (err) { line = null; }
+                  const row = FAST.BY_ID[hp.preset];
+                  const standard = !!row;
+                  const thickness = line ? line.thickness : primaryPart.h;
+                  const help = standard ? FAST.lengthHelper({
+                    id: hp.preset,
+                    thickness: hp.type === 'blind' ? Math.min(thickness, hp.depth) : thickness,
+                    head: hp.head,
+                    headDepth: hp.head === 'counterbore' ? hp.cbDepth : hp.head === 'countersink' ? Math.max(0, (hp.csDia - hp.diameter) / 2 / Math.tan(((hp.csAngle || 90) / 2) * Math.PI / 180)) : 0,
+                    nut: hp.nut, nutSide: hp.nutSide, nutDepth: hp.nutDepth,
+                    thread: hp.fit === 'thread', threadDepth: hp.threadDepth,
+                  }) : { text: 'Pick a fastener size to see which bolt length fits.' };
+                  const sel = 'mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white';
+                  const chip = (on, tone) => `py-1.5 px-2 rounded-lg border font-medium ${on ? (tone || 'border-rose-400 bg-rose-500/20 text-rose-200') : 'border-slate-800 bg-slate-900 text-slate-400'}`;
+                  const setFastener = (id, fit, series) => {
+                    if (id === 'custom') { setHoleParams(p => ({ ...p, preset: 'custom', fit: 'normal' })); return; }
+                    setHoleParams(p => ({ ...p, preset: id, fit, series, ...fastenerDefaults(id, fit, series), head: p.head, nut: p.nut }));
+                  };
+                  const dirName = Math.abs(dir[0]) > 0.99 ? (dir[0] > 0 ? '+X' : '−X') : Math.abs(dir[1]) > 0.99 ? (dir[1] > 0 ? '+Y (up)' : '−Y (down)') : Math.abs(dir[2]) > 0.99 ? (dir[2] > 0 ? '+Z' : '−Z') : 'angled';
+                  return (
                   <>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {[
-                        { id: 'through', label: 'Through Hole' },
-                        { id: 'countersink', label: 'Countersink' },
-                        { id: 'slot', label: 'Adjust Slot' },
-                        { id: 'boss', label: 'Screw Boss' }
-                      ].map(t => (
-                        <button
-                          key={t.id}
-                          onClick={() => setHoleParams(p => ({ ...p, type: t.id }))}
-                          className={`py-1.5 px-2 rounded-lg border font-medium ${holeParams.type === t.id ? 'border-rose-400 bg-rose-500/20 text-rose-200' : 'border-slate-800 bg-slate-900 text-slate-400'}`}
-                        >
-                          {t.label}
-                        </button>
-                      ))}
+                    <div data-testid="hole-help" className="text-[11px] leading-snug text-slate-400 bg-slate-900/70 border border-slate-800 rounded-lg px-2 py-1.5">
+                      Click any face of the part to place the hole. The preview shows what will be cut. Press Apply to cut it.
                     </div>
 
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button data-testid="hole-type-through" onClick={() => setHoleParams(p => ({ ...p, type: 'through' }))} className={chip(hp.type === 'through')}>Through hole</button>
+                      <button data-testid="hole-type-blind" onClick={() => setHoleParams(p => ({ ...p, type: 'blind' }))} className={chip(hp.type === 'blind')}>Blind (set depth)</button>
+                    </div>
+                    {hp.type === 'blind' && (
+                      <SliderWithInput
+                        label="Hole depth"
+                        valueMm={hp.depth}
+                        minMm={0.5}
+                        maxMm={Math.max(1, +(thickness - 0.2).toFixed(1))}
+                        stepMm={0.1}
+                        unit={unit}
+                        accentClass="text-rose-300"
+                        onChangeMm={v => setHoleParams(p => ({ ...p, depth: +v.toFixed(1) }))}
+                      />
+                    )}
+
                     <div className="grid grid-cols-2 gap-2">
-                      <label className="text-[11px] text-slate-400">Fastener
-                        <select data-testid="fastener-preset" value={holeParams.preset || 'M4'} onChange={(e) => {
-                          const spec = fastenerHole(e.target.value, holeParams.fit || 'normal', holeParams.pitch || 'coarse');
-                          setHoleParams(p => ({ ...p, preset: e.target.value, diameter: spec ? spec.diameter : p.diameter, pitchMm: spec ? spec.pitch : p.pitchMm }));
-                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
-                          {Object.keys(FASTENERS).map((id) => <option key={id} value={id}>{id}</option>)}
+                      <label className="text-[11px] text-slate-400">Size
+                        <select data-testid="fastener-preset" value={hp.preset || 'custom'} onChange={(e) => setFastener(e.target.value, hp.fit === 'tap' || hp.fit === 'thread' ? hp.fit : (hp.fit || 'normal'), hp.series || 'coarse')} className={sel}>
+                          <option value="custom">Custom diameter</option>
+                          <optgroup label="Metric">
+                            {FAST.TABLE.filter(r => r.system === 'metric').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
+                          <optgroup label="SAE / inch">
+                            {FAST.TABLE.filter(r => r.system === 'imperial').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
                         </select>
                       </label>
                       <label className="text-[11px] text-slate-400">Fit
-                        <select data-testid="fastener-fit" value={holeParams.fit || 'normal'} onChange={(e) => {
-                          const spec = fastenerHole(holeParams.preset || 'M4', e.target.value, holeParams.pitch || 'coarse');
-                          setHoleParams(p => ({ ...p, fit: e.target.value, diameter: spec ? (p.tap ? spec.tap : spec.diameter) : p.diameter }));
-                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
-                          <option value="close">Close</option>
-                          <option value="normal">Normal</option>
-                          <option value="loose">Loose</option>
+                        <select data-testid="fastener-fit" disabled={!standard} value={hp.fit || 'normal'} onChange={(e) => setFastener(hp.preset, e.target.value, hp.series || 'coarse')} className={sel + ' disabled:opacity-40'}>
+                          <option value="close">Clearance, close</option>
+                          <option value="normal">Clearance, normal</option>
+                          <option value="loose">Clearance, loose</option>
+                          <option value="tap">Tap drill size</option>
+                          <option value="thread">Threaded (modelled)</option>
                         </select>
                       </label>
-                      <label className="text-[11px] text-slate-400">Pitch
-                        <select data-testid="fastener-pitch" value={holeParams.pitch || 'coarse'} onChange={(e) => {
-                          const spec = fastenerHole(holeParams.preset || 'M4', holeParams.fit || 'normal', e.target.value);
-                          setHoleParams(p => ({ ...p, pitch: e.target.value, pitchMm: spec ? spec.pitch : p.pitchMm, diameter: p.tap && spec ? spec.tap : p.diameter }));
-                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
-                          <option value="coarse">Coarse</option>
-                          <option value="fine">Fine</option>
+                      <label className="text-[11px] text-slate-400">Thread series
+                        <select data-testid="fastener-pitch" disabled={!standard} value={hp.series || 'coarse'} onChange={(e) => setFastener(hp.preset, hp.fit || 'normal', e.target.value)} className={sel + ' disabled:opacity-40'}>
+                          <option value="coarse">{row && row.system === 'imperial' ? 'UNC (coarse)' : 'Coarse'}</option>
+                          <option value="fine">{row && row.system === 'imperial' ? 'UNF (fine)' : 'Fine'}</option>
                         </select>
                       </label>
                       <label className="text-[11px] text-slate-400">Shape
-                        <select data-testid="hole-shape" value={holeParams.shape || 'round'} onChange={(e) => setHoleParams(p => ({ ...p, shape: e.target.value, sides: e.target.value === 'polygon' ? (p.sides || 6) : p.sides }))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                        <select data-testid="hole-shape" value={hp.shape || 'round'} onChange={(e) => setHoleParams(p => ({ ...p, shape: e.target.value, sides: e.target.value === 'polygon' ? (p.sides || 6) : p.sides }))} className={sel}>
                           <option value="round">Round</option>
-                          <option value="ellipse">Ellipse</option>
                           <option value="polygon">Polygon</option>
                         </select>
                       </label>
                     </div>
-                    {(holeParams.shape === 'polygon') && (
+                    {(hp.shape === 'polygon') && (
                       <label className="text-[11px] text-slate-400 block">Sides
-                        <select data-testid="hole-sides" value={holeParams.sides || 6} onChange={(e) => setHoleParams(p => ({ ...p, sides: Number(e.target.value) }))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                        <select data-testid="hole-sides" value={hp.sides || 6} onChange={(e) => setHoleParams(p => ({ ...p, sides: Number(e.target.value) }))} className={sel}>
                           {[[3, 'Triangle'], [4, 'Square'], [5, 'Pentagon'], [6, 'Hexagon'], [8, 'Octagon'], [12, '12 sides']].map(([n, name]) => <option key={n} value={n}>{name}</option>)}
                         </select>
                       </label>
                     )}
-                    <button data-testid="hole-tap" type="button" onClick={() => {
-                      const spec = fastenerHole(holeParams.preset || 'M4', holeParams.fit || 'normal', holeParams.pitch || 'coarse');
-                      setHoleParams(p => ({ ...p, tap: !p.tap, diameter: spec ? (p.tap ? spec.diameter : spec.tap) : p.diameter }));
-                    }} className="w-full py-1.5 rounded-lg border border-slate-700 text-slate-200">{holeParams.tap ? 'Tap hole (minor diameter)' : 'Clearance hole'}</button>
+
+                    <SliderWithInput
+                      label="Hole Width / Diameter (or Drag Ring)"
+                      valueMm={hp.diameter}
+                      minMm={1.5}
+                      maxMm={Math.max(4, Math.min(primaryPart.w, primaryPart.d, primaryPart.h) * 0.95)}
+                      stepMm={0.1}
+                      unit={unit}
+                      accentClass="text-rose-300"
+                      onChangeMm={v => setHoleParams(p => ({ ...p, preset: 'custom', fit: 'normal', diameter: +v.toFixed(2) }))}
+                    />
+                    {standard && hp.fit === 'thread' && (
+                      <div className="space-y-3 border-l-2 border-rose-500/40 pl-2">
+                        <SliderWithInput
+                          label="Thread pitch"
+                          valueMm={hp.pitch}
+                          minMm={0.2}
+                          maxMm={3}
+                          stepMm={0.05}
+                          unit={unit}
+                          accentClass="text-rose-300"
+                          onChangeMm={v => setHoleParams(p => ({ ...p, pitch: +v.toFixed(3), diameter: +(row.major - 1.082532 * v).toFixed(2) }))}
+                        />
+                        <SliderWithInput
+                          label="Thread depth"
+                          valueMm={Math.min(hp.threadDepth, hp.type === 'blind' ? hp.depth : thickness)}
+                          minMm={1}
+                          maxMm={Math.max(2, +(hp.type === 'blind' ? hp.depth : thickness).toFixed(1))}
+                          stepMm={0.5}
+                          unit={unit}
+                          accentClass="text-rose-300"
+                          onChangeMm={v => setHoleParams(p => ({ ...p, threadDepth: +v.toFixed(1) }))}
+                        />
+                        <div className="text-[10px] text-slate-500">Modelled right-hand thread, {FAST.label(row)}: major {row.major} mm, pitch {(+hp.pitch).toFixed(3)} mm. Larger models take a moment to build.</div>
+                      </div>
+                    )}
+
                     <div>
-                      <div className="text-slate-300 font-medium mb-1">Quick Hardware Preset</div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {Object.entries(HOLE_PRESET_DIAMS).map(([sz, diam]) => (
-                          <button
-                            key={sz}
-                            onClick={() => setHoleParams(p => ({ ...p, preset: sz, diameter: diam }))}
-                            className={`py-1.5 rounded-lg border font-mono-num font-semibold ${holeParams.preset === sz ? 'border-rose-400 bg-rose-500/20 text-white' : 'border-slate-800 bg-slate-900 text-slate-400'}`}
-                          >
-                            {sz}
-                          </button>
+                      <div className="text-slate-300 font-medium mb-1">Screw head</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <button data-testid="hole-head-none" onClick={() => setHoleParams(p => ({ ...p, head: 'none' }))} className={chip(hp.head === 'none', 'border-orange-400 bg-orange-500/20 text-orange-200')}>Plain</button>
+                        <button data-testid="hole-head-counterbore" onClick={() => setHoleParams(p => ({ ...p, head: 'counterbore' }))} className={chip(hp.head === 'counterbore', 'border-orange-400 bg-orange-500/20 text-orange-200')}>Counterbore</button>
+                        <button data-testid="hole-head-countersink" onClick={() => setHoleParams(p => ({ ...p, head: 'countersink' }))} className={chip(hp.head === 'countersink', 'border-orange-400 bg-orange-500/20 text-orange-200')}>Countersink</button>
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-1">Counterbore fits a socket head cap screw. Countersink fits a flat head screw ({row ? row.flatAngle : 90}°).</div>
+                    </div>
+                    {hp.head === 'counterbore' && (
+                      <div className="space-y-3">
+                        <SliderWithInput label="Counterbore diameter" valueMm={hp.cbDia} minMm={hp.diameter + 0.5} maxMm={Math.max(hp.diameter + 1, Math.min(primaryPart.w, primaryPart.d) - 2)} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={v => setHoleParams(p => ({ ...p, cbDia: +v.toFixed(2) }))} />
+                        <SliderWithInput label="Counterbore depth" valueMm={hp.cbDepth} minMm={0.5} maxMm={Math.max(1, +(thickness - 0.5).toFixed(1))} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={v => setHoleParams(p => ({ ...p, cbDepth: +v.toFixed(2) }))} />
+                      </div>
+                    )}
+                    {hp.head === 'countersink' && (
+                      <div className="space-y-3">
+                        <SliderWithInput label="Countersink diameter" valueMm={hp.csDia} minMm={hp.diameter + 0.5} maxMm={Math.max(hp.diameter + 1, Math.min(primaryPart.w, primaryPart.d) - 2)} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={v => setHoleParams(p => ({ ...p, csDia: +v.toFixed(2) }))} />
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {[82, 90].map((a) => <button key={a} data-testid={'hole-cs-angle-' + a} onClick={() => setHoleParams(p => ({ ...p, csAngle: a }))} className={chip(hp.csAngle === a, 'border-orange-400 bg-orange-500/20 text-orange-200')}>{a}° {a === 90 ? '(metric)' : '(SAE)'}</button>)}
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <button data-testid="hole-nut-toggle" onClick={() => setHoleParams(p => ({ ...p, nut: !p.nut }))} className={'w-full ' + chip(hp.nut, 'border-sky-400 bg-sky-500/20 text-sky-200')}>{hp.nut ? 'Nut pocket on' : 'Add a nut pocket'}</button>
+                    </div>
+                    {hp.nut && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button data-testid="hole-nut-hex" onClick={() => setHoleParams(p => ({ ...p, nutShape: 'hex', nutAcross: row ? FAST.pocketSizes(row, 0.2).hexAF : p.nutAcross }))} className={chip(hp.nutShape === 'hex', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Hex nut</button>
+                          <button data-testid="hole-nut-square" onClick={() => setHoleParams(p => ({ ...p, nutShape: 'square', nutAcross: row ? FAST.pocketSizes(row, 0.2).squareAF : p.nutAcross }))} className={chip(hp.nutShape === 'square', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Square nut</button>
+                          <button data-testid="hole-nut-entry" onClick={() => setHoleParams(p => ({ ...p, nutSide: 'entry' }))} className={chip(hp.nutSide === 'entry', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Entry side</button>
+                          <button data-testid="hole-nut-exit" onClick={() => setHoleParams(p => ({ ...p, nutSide: 'exit' }))} className={chip(hp.nutSide === 'exit', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Far side</button>
+                        </div>
+                        <SliderWithInput label="Nut pocket width (across flats)" valueMm={hp.nutAcross} minMm={2} maxMm={Math.max(4, Math.min(primaryPart.w, primaryPart.d) - 2)} stepMm={0.1} unit={unit} accentClass="text-sky-300" onChangeMm={v => setHoleParams(p => ({ ...p, nutAcross: +v.toFixed(2) }))} />
+                        <SliderWithInput label="Nut pocket depth" valueMm={hp.nutDepth} minMm={0.8} maxMm={Math.max(1.5, +(thickness - 0.5).toFixed(1))} stepMm={0.1} unit={unit} accentClass="text-sky-300" onChangeMm={v => setHoleParams(p => ({ ...p, nutDepth: +v.toFixed(2) }))} />
+                        <SliderWithInput label="Nut pocket turn" valueMm={hp.nutRot || 0} minMm={0} maxMm={60} stepMm={1} isRawUnit suffix="°" accentClass="text-sky-300" onChangeMm={v => setHoleParams(p => ({ ...p, nutRot: Math.round(v) }))} />
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="text-slate-300 font-medium mb-1">Direction <span className="text-slate-500 font-normal">({dirName})</span></div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {[['normal', 'Into face'], ['x', 'X'], ['y', 'Y'], ['z', 'Z']].map(([id, name]) => (
+                          <button key={id} data-testid={'hole-axis-' + id} onClick={() => setHoleParams(p => ({ ...p, axis: id }))} className={chip(hp.axis === id, 'border-emerald-400 bg-emerald-500/20 text-emerald-200')}>{name}</button>
                         ))}
                       </div>
                     </div>
+                    <div className="space-y-3">
+                      <SliderWithInput label="Hole X" valueMm={origin[0]} minMm={-primaryPart.w / 2} maxMm={primaryPart.w / 2} stepMm={0.1} unit={unit} accentClass="text-rose-300" onChangeMm={v => setHoleParams(p => ({ ...p, partId: primaryPart.id, origin: [+v.toFixed(2), origin[1], origin[2]], faceNormal: placed ? p.faceNormal : [0, 1, 0] }))} />
+                      <SliderWithInput label="Hole Y (height)" valueMm={origin[1]} minMm={0} maxMm={primaryPart.h} stepMm={0.1} unit={unit} accentClass="text-rose-300" onChangeMm={v => setHoleParams(p => ({ ...p, partId: primaryPart.id, origin: [origin[0], +v.toFixed(2), origin[2]], faceNormal: placed ? p.faceNormal : [0, 1, 0] }))} />
+                      <SliderWithInput label="Hole Z" valueMm={origin[2]} minMm={-primaryPart.d / 2} maxMm={primaryPart.d / 2} stepMm={0.1} unit={unit} accentClass="text-rose-300" onChangeMm={v => setHoleParams(p => ({ ...p, partId: primaryPart.id, origin: [origin[0], origin[1], +v.toFixed(2)], faceNormal: placed ? p.faceNormal : [0, 1, 0] }))} />
+                    </div>
 
-                    <div className="space-y-3 pt-1">
-                      <SliderWithInput
-                        label="Hole Width / Diameter (or Drag Ring)"
-                        valueMm={holeParams.diameter}
-                        minMm={1.5}
-                        maxMm={Math.max(4, Math.min(primaryPart.w, primaryPart.d) - 4)}
-                        stepMm={0.1}
-                        unit={unit}
-                        accentClass="text-rose-300"
-                        onChangeMm={v => setHoleParams(p => ({ ...p, preset: 'custom', diameter: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position X"
-                        valueMm={holeParams.offsetX}
-                        minMm={-(primaryPart.w / 2 - holeParams.diameter / 2 - 1)}
-                        maxMm={primaryPart.w / 2 - holeParams.diameter / 2 - 1}
-                        unit={unit}
-                        accentClass="text-rose-300"
-                        onChangeMm={v => setHoleParams(p => ({ ...p, offsetX: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position Z"
-                        valueMm={holeParams.offsetZ}
-                        minMm={-(primaryPart.d / 2 - holeParams.diameter / 2 - 1)}
-                        maxMm={primaryPart.d / 2 - holeParams.diameter / 2 - 1}
-                        unit={unit}
-                        accentClass="text-rose-300"
-                        onChangeMm={v => setHoleParams(p => ({ ...p, offsetZ: +v.toFixed(1) }))}
-                      />
+                    <div data-testid="hole-length-help" className="text-[11px] leading-snug text-emerald-200 bg-emerald-950/40 border border-emerald-800/60 rounded-lg px-2 py-1.5">
+                      {help.text}
                     </div>
 
                     <button onClick={applyHoleFeature} className="w-full py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold">
                       Apply Hole / Mount
                     </button>
                   </>
-                )}
+                  );
+                })()}
 
                 {/* INDENT / POCKET DIP TOOL */}
                 {activeTool === 'indent' && primaryPart && (

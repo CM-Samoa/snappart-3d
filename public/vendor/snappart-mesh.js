@@ -581,11 +581,183 @@
     return current;
   }
 
+  // ---- Holes along any axis -------------------------------------------------
+  // Ray against a triangle soup. Returns every hit as a distance along the line,
+  // in both directions, so a line placed anywhere on the part gives its entry and exit.
+  function lineHits(positions, indices, origin, dir) {
+    const hits = [];
+    const ox = origin[0], oy = origin[1], oz = origin[2];
+    const dx = dir[0], dy = dir[1], dz = dir[2];
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
+      const e1x = positions[b] - positions[a], e1y = positions[b + 1] - positions[a + 1], e1z = positions[b + 2] - positions[a + 2];
+      const e2x = positions[c] - positions[a], e2y = positions[c + 1] - positions[a + 1], e2z = positions[c + 2] - positions[a + 2];
+      const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+      const det = e1x * px + e1y * py + e1z * pz;
+      if (Math.abs(det) < 1e-12) continue;
+      const inv = 1 / det;
+      const tx = ox - positions[a], ty = oy - positions[a + 1], tz = oz - positions[a + 2];
+      const u = (tx * px + ty * py + tz * pz) * inv;
+      if (u < -1e-9 || u > 1 + 1e-9) continue;
+      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) * inv;
+      if (v < -1e-9 || u + v > 1 + 1e-9) continue;
+      hits.push((e2x * qx + e2y * qy + e2z * qz) * inv);
+    }
+    return hits;
+  }
+
+  function unit3(v) {
+    const len = Math.hypot(v[0], v[1], v[2]) || 1;
+    return [v[0] / len, v[1] / len, v[2] / len];
+  }
+
+  function cross3(a, b) {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  }
+
+  // Column-major 4x4 that maps the cutter frame (z is the drill direction, z = 0 at the entry) onto the part.
+  function drillMatrix(entry, dir) {
+    const z = unit3(dir);
+    const helper = Math.abs(z[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const x = unit3(cross3(helper, z));
+    const y = cross3(z, x);
+    return [x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, entry[0], entry[1], entry[2], 1];
+  }
+
+  function wasmCircleLoop(points, radiusAt) {
+    const loop = [];
+    for (let k = 0; k < points; k++) {
+      const theta = (k / points) * Math.PI * 2;
+      const r = radiusAt(k / points);
+      loop.push([r * Math.cos(theta), r * Math.sin(theta)]);
+    }
+    return loop;
+  }
+
+  // Void of a real internal thread: the cross-section's radius follows the thread profile
+  // around the circle, and twisting it one turn per pitch turns that into a helix.
+  function threadCutter(Manifold, wasm, track, thread, z0, length) {
+    const F = root.SnapPartFasteners;
+    const pitch = Math.max(0.2, Number(thread.pitch) || 1);
+    const major = Number(thread.major);
+    const minor = Number(thread.minor);
+    const loop = wasmCircleLoop(96, (u) => (F ? F.threadRadius(u, major, minor, pitch) : minor / 2));
+    const section = track.keep(new wasm.CrossSection([loop], 'Positive'));
+    const turns = length / pitch;
+    const divisions = Math.max(2, Math.min(900, Math.ceil(turns * 18)));
+    let body = track.keep(Manifold.extrude(section, length, divisions, 360 * turns));
+    body = track.keep(body.translate([0, 0, z0]));
+    return body;
+  }
+
+  function lineThroughPart(part, solidMesh, origin, dir) {
+    const hits = lineHits(solidMesh.positions, solidMesh.indices, origin, dir);
+    if (!hits.length) return null;
+    let tMin = Infinity, tMax = -Infinity;
+    hits.forEach((t) => { if (t < tMin) tMin = t; if (t > tMax) tMax = t; });
+    return { tMin, tMax, thickness: tMax - tMin };
+  }
+
+  function holeCutter(feat, line, Manifold, wasm, track) {
+    const diam = Math.max(0.6, Number(feat.diameter) || 4);
+    const R = diam / 2;
+    const T = line.thickness;
+    const blind = feat.type === 'blind';
+    const depth = blind ? Math.max(0.5, Math.min(Number(feat.depth) || 5, T - 0.2)) : T;
+    const parts = [];
+    const sides = feat.shape === 'polygon' ? Math.max(3, Math.min(12, Math.round(feat.sides || 6))) : 64;
+    const thread = feat.thread && feat.thread.pitch && feat.shape !== 'polygon' ? feat.thread : null;
+    if (thread) {
+      const threadDepth = Math.max(0.5, Math.min(Number(thread.depth) || depth, depth));
+      parts.push(threadCutter(Manifold, wasm, track, thread, -1, threadDepth + 1));
+      if (depth > threadDepth + 0.01) {
+        const rMin = Number(thread.minor) / 2;
+        let core = track.keep(Manifold.cylinder(depth - threadDepth + 0.01, rMin, rMin, 48, false));
+        core = track.keep(core.translate([0, 0, threadDepth - 0.01]));
+        parts.push(core);
+      }
+      if (!blind) {
+        const rMin = Number(thread.minor) / 2;
+        let tail = track.keep(Manifold.cylinder(1.5, rMin, rMin, 48, false));
+        tail = track.keep(tail.translate([0, 0, depth - 0.01]));
+        parts.push(tail);
+      }
+    } else {
+      let body = track.keep(Manifold.cylinder(depth + (blind ? 1 : 2), R, R, sides, false));
+      body = track.keep(body.translate([0, 0, -1]));
+      if (feat.shape === 'ellipse' && feat.diameterY && feat.diameterY !== diam) {
+        body = track.keep(body.scale([1, Math.max(0.2, feat.diameterY / diam), 1]));
+      }
+      parts.push(body);
+    }
+    const head = feat.head;
+    if (head && head.kind === 'counterbore' && head.dia > diam) {
+      const depthCb = Math.max(0.3, Math.min(Number(head.depth) || 3, T - 0.2));
+      let bore = track.keep(Manifold.cylinder(depthCb + 1, head.dia / 2, head.dia / 2, 64, false));
+      bore = track.keep(bore.translate([0, 0, -1]));
+      parts.push(bore);
+    } else if (head && head.kind === 'countersink' && head.dia > diam) {
+      const half = (Math.max(30, Math.min(140, Number(head.angle) || 90)) / 2) * Math.PI / 180;
+      const rTop = head.dia / 2;
+      const coneDepth = Math.min(T - 0.2, (rTop - R) / Math.tan(half));
+      const rOuter = rTop + Math.tan(half);
+      let cone = track.keep(Manifold.cylinder(coneDepth + 1, rOuter, R, 64, false));
+      cone = track.keep(cone.translate([0, 0, -1]));
+      parts.push(cone);
+    }
+    const nut = feat.nut;
+    if (nut && nut.across > 0 && nut.depth > 0) {
+      const nutDepth = Math.min(nut.depth, T - 0.2);
+      const fromExit = nut.side === 'exit';
+      const z0 = fromExit ? T - nutDepth : -1;
+      let pocket;
+      if (nut.shape === 'square') {
+        pocket = track.keep(Manifold.cube([nut.across, nut.across, nutDepth + 1], true));
+        pocket = track.keep(pocket.translate([0, 0, (nutDepth + 1) / 2]));
+      } else {
+        const rc = nut.across / Math.cos(Math.PI / 6) / 2;
+        pocket = track.keep(Manifold.cylinder(nutDepth + 1, rc, rc, 6, false));
+      }
+      if (nut.rot) pocket = track.keep(pocket.rotate(0, 0, nut.rot));
+      pocket = track.keep(pocket.translate([0, 0, z0]));
+      parts.push(pocket);
+    }
+    return parts.length === 1 ? parts[0] : track.keep(Manifold.union(parts));
+  }
+
+  function applyHoleV2(current, feat, base, Manifold, wasm, track) {
+    const dir = unit3(feat.dir || [0, -1, 0]);
+    const origin = feat.origin;
+    const line = lineThroughPart(null, base, origin, dir);
+    if (!line || line.thickness < 0.3) return current;
+    const cutter = holeCutter(feat, line, Manifold, wasm, track);
+    const entry = [origin[0] + dir[0] * line.tMin, origin[1] + dir[1] * line.tMin, origin[2] + dir[2] * line.tMin];
+    const placed = track.keep(cutter.transform(drillMatrix(entry, dir)));
+    const next = track.keep(current.subtract(placed));
+    return next.isEmpty() ? current : next;
+  }
+
+  // Thickness of the part along a line, for the length helper and the preview.
+  function holeLine(part, origin, dir) {
+    const local = buildLocal(Object.assign({}, part, { features: [], pins: [] }));
+    if (!local) return null;
+    const line = lineThroughPart(part, { positions: local.positions, indices: local.indices }, origin, unit3(dir));
+    return line;
+  }
+
   function applyHoles(solid, part, Manifold, track) {
     const features = part.features || [];
     let current = solid;
+    let baseMesh = null;
     for (let n = 0; n < features.length; n++) {
       const feat = features[n];
+      if (feat.origin && feat.origin.length === 3) {
+        if (!baseMesh) baseMesh = extract(solid);
+        if (!baseMesh) continue;
+        current = applyHoleV2(current, feat, baseMesh, Manifold, wasmApi(), track);
+        continue;
+      }
       const diam = Math.max(0.6, Number(feat.diameter) || 4);
       const radius = diam / 2;
       const maxX = Math.max(0, part.w / 2 - radius - 0.2);
@@ -1687,6 +1859,8 @@
     surfaceY,
     parseFile,
     parse3MF,
+    holeLine,
+    lineHits,
     findFreeSpot: freeSpot,
     takeExportWarning,
     displayTriangles,

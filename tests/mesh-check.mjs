@@ -11,6 +11,7 @@ vm.runInThisContext(
   fs.readFileSync('public/vendor/fflate.min.js', 'utf8') +
   '\nglobalThis.fflate = module.exports;'
 );
+vm.runInThisContext(fs.readFileSync('public/vendor/snappart-fasteners.js', 'utf8'));
 vm.runInThisContext(fs.readFileSync('public/vendor/snappart-mesh.js', 'utf8'));
 
 const api = globalThis.SnapPartMesh;
@@ -486,6 +487,143 @@ function load3mf(name) {
   // The whole path through parseFile, with THREE absent, reports a clear error instead of throwing.
   const viaFile = api.parseFile('syn.3mf', zipped.buffer.slice(zipped.byteOffset, zipped.byteOffset + zipped.byteLength), { w: 220, d: 220, h: 250 }, []);
   if (!viaFile.error && !viaFile.parts) throw new Error('parseFile returned nothing');
+}
+
+// ---- Hole engine: any axis, face normals, threads, heads, nut pockets --------
+{
+  const base = part({ w: 40, h: 30, d: 50 });
+  const volumeOfLocal = (local) => stats(local).volume;
+  const plainVol = volumeOfLocal(api.buildLocal(base));
+  const cyl = (r, len) => Math.PI * r * r * len;
+  // A 6 mm hole straight through along each axis removes about pi r^2 times the thickness.
+  const axes = {
+    x: { origin: [-20, 15, 0], dir: [1, 0, 0], thick: 40, probe: [0, 15, 0], solid: [0, 15, 12] },
+    y: { origin: [0, 30, 0], dir: [0, -1, 0], thick: 30, probe: [0, 15, 0], solid: [12, 15, 0] },
+    z: { origin: [0, 15, 25], dir: [0, 0, -1], thick: 50, probe: [0, 15, 0], solid: [12, 15, 0] },
+  };
+  Object.keys(axes).forEach((k) => {
+    const a = axes[k];
+    const local = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 6, origin: a.origin, dir: a.dir }] }));
+    const removed = plainVol - volumeOfLocal(local);
+    if (Math.abs(removed - cyl(3, a.thick)) > cyl(3, a.thick) * 0.03) throw new Error('hole along ' + k + ' removed ' + removed + ' expected ' + cyl(3, a.thick));
+    if (inside(local, a.probe)) throw new Error('hole along ' + k + ' left material on the axis');
+    if (!inside(local, a.solid)) throw new Error('hole along ' + k + ' removed too much');
+  });
+  // A hole entered from the far side of the click point still finds the face (any point on the line is fine).
+  const mid = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 6, origin: [0, 15, 0], dir: [0, 0, 1] }] }));
+  if (inside(mid, [0, 15, 20])) throw new Error('hole from an interior point did not reach the face');
+  // Slanted along a face normal: tilted 30 degrees about X, still bores a clean void through the middle.
+  const tilt = [0, -Math.cos(Math.PI / 6), Math.sin(Math.PI / 6)];
+  const slanted = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 5, origin: [0, 15, 0], dir: tilt }] }));
+  if (inside(slanted, [0, 15, 0])) throw new Error('slanted hole is solid at its centre');
+  if (inside(slanted, [0, 15 + tilt[1] * 6, 6 * tilt[2]])) throw new Error('slanted hole is solid along its axis');
+  // Blind hole: set depth, leaves the far wall.
+  const blind = api.buildLocal(Object.assign({}, base, { features: [{ type: 'blind', diameter: 6, depth: 10, origin: [0, 30, 0], dir: [0, -1, 0] }] }));
+  const blindRemoved = plainVol - volumeOfLocal(blind);
+  if (Math.abs(blindRemoved - cyl(3, 10)) > cyl(3, 10) * 0.03) throw new Error('blind hole removed ' + blindRemoved);
+  if (!inside(blind, [0, 5, 0]) || inside(blind, [0, 25, 0])) throw new Error('blind hole depth wrong');
+  // Counterbore (M3 cap head): head recess wider at the top.
+  const bore = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 3.4, origin: [0, 30, 0], dir: [0, -1, 0], head: { kind: 'counterbore', dia: 6.2, depth: 3.2 } }] }));
+  if (inside(bore, [2.5, 28.5, 0])) throw new Error('counterbore missing');
+  if (!inside(bore, [2.5, 20, 0])) throw new Error('counterbore too deep');
+  // Countersink, 90 degrees: radius shrinks by 1 per mm of depth.
+  const sink = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 3.4, origin: [0, 30, 0], dir: [0, -1, 0], head: { kind: 'countersink', dia: 7, angle: 90 } }] }));
+  if (inside(sink, [3.0, 29.7, 0])) throw new Error('countersink top missing');
+  if (!inside(sink, [3.0, 28.0, 0])) throw new Error('countersink too wide lower down');
+  // Hex nut pocket on the exit side, AF 5.7 (M3 + clearance), depth 2.6.
+  const nut = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 3.4, origin: [0, 30, 0], dir: [0, -1, 0], nut: { shape: 'hex', across: 5.7, depth: 2.6, side: 'exit', rot: 0 } }] }));
+  if (inside(nut, [2.6, 1.0, 0])) throw new Error('nut pocket missing at the exit face');
+  if (!inside(nut, [2.6, 6.0, 0]) || !inside(nut, [2.6, 28, 0])) throw new Error('nut pocket in the wrong place');
+  // Square nut on the entry side.
+  const sq = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 3.4, origin: [0, 30, 0], dir: [0, -1, 0], nut: { shape: 'square', across: 5.7, depth: 2.6, side: 'entry', rot: 0 } }] }));
+  if (inside(sq, [2.7, 29, 2.7])) throw new Error('square pocket missing a corner');
+  // Modelled thread: M6 x 1, 12 deep. The void is between the minor and the major cylinder in volume, with no flat bore.
+  const sp = globalThis.SnapPartFasteners.spec('M6', 'thread', 'coarse');
+  const threaded = api.buildLocal(Object.assign({}, base, { features: [{ type: 'blind', diameter: sp.minor, depth: 12, origin: [0, 30, 0], dir: [0, -1, 0], thread: { pitch: sp.pitch, major: sp.major, minor: sp.minor, depth: 12 } }] }));
+  const threadRemoved = plainVol - volumeOfLocal(threaded);
+  const minorVol = cyl(sp.minor / 2, 12);
+  const majorVol = cyl(sp.major / 2, 12);
+  if (!(threadRemoved > minorVol * 1.05 && threadRemoved < majorVol * 0.97)) throw new Error('thread volume ' + threadRemoved + ' not between ' + minorVol + ' and ' + majorVol);
+  // Real helix: at a fixed radius between minor and major, material alternates with depth, once per pitch.
+  const rMid = (sp.minor + sp.major) / 4;
+  let flips = 0;
+  let last = null;
+  for (let z = 0.5; z < 11; z += 0.05) {
+    const here = inside(threaded, [rMid, 30 - z, 0]);
+    if (last !== null && here !== last) flips++;
+    last = here;
+  }
+  if (flips < 2 * 9) throw new Error('thread should alternate about twice per pitch, saw ' + flips + ' changes in 10.5 mm');
+  if (flips > 2 * 12) throw new Error('thread pitch is too fine: ' + flips);
+  // Right-hand: the same thread bored along +X must give the same volume.
+  const along = api.buildLocal(Object.assign({}, base, { features: [{ type: 'blind', diameter: sp.minor, depth: 12, origin: [-20, 15, 0], dir: [1, 0, 0], thread: { pitch: sp.pitch, major: sp.major, minor: sp.minor, depth: 12 } }] }));
+  const alongRemoved = plainVol - volumeOfLocal(along);
+  if (Math.abs(alongRemoved - threadRemoved) > threadRemoved * 0.03) throw new Error('thread along X differs: ' + alongRemoved + ' vs ' + threadRemoved);
+  // Legacy holes (offsetX, offsetZ, no origin) still bore straight down from the top.
+  const legacy = api.buildLocal(Object.assign({}, base, { features: [{ type: 'through', diameter: 6, offsetX: 5, offsetZ: 0 }] }));
+  if (inside(legacy, [5, 15, 0]) || !inside(legacy, [0, 15, 0])) throw new Error('legacy hole moved');
+  // The line helper reports the thickness the UI shows.
+  const line = api.holeLine(base, [0, 15, 0], [1, 0, 0]);
+  if (!line || Math.abs(line.thickness - 40) > 0.01) throw new Error('holeLine thickness ' + JSON.stringify(line));
+}
+
+// ---- Fastener table against the published standard values -------------------
+{
+  const F = globalThis.SnapPartFasteners;
+  const near2 = (a, b, tol, label) => { if (Math.abs(a - b) > tol) throw new Error(label + ': ' + a + ' vs ' + b); };
+  // ISO 261 coarse pitch and ISO 4762 head sizes, ISO 273 normal clearance, ISO 4032 nuts.
+  const iso = {
+    M2: [0.4, 3.8, 2.4, 4, 1.6], 'M2.5': [0.45, 4.5, 2.9, 5, 2], M3: [0.5, 5.5, 3.4, 5.5, 2.4], M4: [0.7, 7, 4.5, 7, 3.2],
+    M5: [0.8, 8.5, 5.5, 8, 4.7], M6: [1, 10, 6.6, 10, 5.2], M8: [1.25, 13, 9, 13, 6.8], M10: [1.5, 16, 11, 16, 8.4], M12: [1.75, 18, 13.5, 18, 10.8],
+  };
+  Object.keys(iso).forEach((id) => {
+    const row = F.BY_ID[id];
+    const [pitch, dk, clear, s, m] = iso[id];
+    near2(row.coarse, pitch, 1e-9, id + ' pitch');
+    near2(row.headDia, dk, 1e-9, id + ' head dk');
+    near2(row.headHeight, row.major, 1e-9, id + ' head k');
+    near2(row.normal, clear, 1e-9, id + ' clearance');
+    near2(row.nutAF, s, 1e-9, id + ' nut s');
+    near2(row.nutT, m, 1e-9, id + ' nut m');
+    near2(row.tap, row.major - pitch, 1e-9, id + ' tap drill');
+    if (!(row.close < row.normal && row.normal < row.loose)) throw new Error(id + ' clearance order');
+  });
+  // ISO 10642 theoretical head diameters (the standard starts at M3).
+  const flat = { M3: 6.72, M4: 8.96, M5: 11.2, M6: 13.44, M8: 17.92, M10: 22.4, M12: 26.88 };
+  Object.keys(flat).forEach((id) => near2(F.BY_ID[id].flatDia, flat[id], 1e-9, id + ' flat head'));
+  // ASME B1.1 threads per inch, ASME B18.3 head sizes (inches), tap drills (inches).
+  const asme = {
+    '#2': [0.086, 56, 64, 0.140, 0.197, 0.070], '#4': [0.112, 40, 48, 0.183, 0.255, 0.089], '#6': [0.138, 32, 40, 0.226, 0.307, 0.1065],
+    '#8': [0.164, 32, 36, 0.270, 0.359, 0.136], '#10': [0.190, 24, 32, 0.312, 0.411, 0.1495], '1/4': [0.25, 20, 28, 0.375, 0.531, 0.201],
+    '5/16': [0.3125, 18, 24, 0.469, 0.656, 0.257], '3/8': [0.375, 16, 24, 0.562, 0.781, 0.3125], '1/2': [0.5, 13, 20, 0.75, 0.938, 0.4219],
+  };
+  Object.keys(asme).forEach((id) => {
+    const row = F.BY_ID[id];
+    const [d, unc, unf, head, flatDia, tapIn] = asme[id];
+    near2(row.major, d * 25.4, 0.001, id + ' major');
+    near2(row.coarse, 25.4 / unc, 0.0001, id + ' UNC pitch');
+    near2(row.fine, 25.4 / unf, 0.0001, id + ' UNF pitch');
+    near2(row.headDia, head * 25.4, 0.001, id + ' head A');
+    near2(row.flatDia, flatDia * 25.4, 0.001, id + ' flat head A');
+    near2(row.tap, tapIn * 25.4, 0.001, id + ' tap drill');
+    if (!(row.close < row.normal && row.normal < row.loose)) throw new Error(id + ' clearance order');
+    if (row.flatAngle !== 82) throw new Error(id + ' flat head should be 82 degrees');
+  });
+  ['M3', 'M6', 'M12'].forEach((id) => { if (F.BY_ID[id].flatAngle !== 90) throw new Error(id + ' flat head should be 90 degrees'); });
+  // Every size the menu offers is in the table, in order.
+  const wanted = ['M2', 'M2.5', 'M3', 'M4', 'M5', 'M6', 'M8', 'M10', 'M12', '#2', '#4', '#6', '#8', '#10', '1/4', '5/16', '3/8', '1/2'];
+  if (F.TABLE.map((r) => r.id).join() !== wanted.join()) throw new Error('fastener list changed: ' + F.TABLE.map((r) => r.id));
+  // Derived values: thread minor from ISO 68-1 (D - 1.0825 P), hex corners from flats.
+  const m6 = F.spec('M6', 'thread', 'coarse');
+  near2(m6.minor, 6 - 1.082532, 0.001, 'M6 minor');
+  near2(F.spec('M6', 'tap', 'coarse').diameter, 5, 1e-9, 'M6 tap drill');
+  near2(F.spec('M6', 'normal', 'coarse').diameter, 6.6, 1e-9, 'M6 normal clearance');
+  near2(m6.nutCorners, 10 / Math.cos(Math.PI / 6), 1e-9, 'M6 nut corners');
+  // The length helper picks the longest standard length that fits.
+  near2(F.lengthHelper({ id: 'M3', thickness: 18, head: 'counterbore', headDepth: 3.2 }).length, 14, 1e-9, 'M3 grip 14.8');
+  near2(F.lengthHelper({ id: 'M4', thickness: 30 }).length, 30, 1e-9, 'M4 in 30 mm');
+  near2(F.lengthHelper({ id: 'M3', thickness: 21.4, nut: true, nutSide: 'exit', nutDepth: 2.6, head: 'counterbore', headDepth: 3.2 }).length, 18, 1e-9, 'M3 with nut');
+  if (!/needs about/.test(F.lengthHelper({ id: 'M6', thickness: 5, thread: true, threadDepth: 5 }).text)) throw new Error('shallow thread not flagged');
 }
 
 console.log('mesh checks passed', {
