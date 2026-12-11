@@ -38,12 +38,38 @@
       }
     };
 
-    const HOLE_PRESET_DIAMS = {
-      M3: 3.4,
-      M4: 4.5,
-      M5: 5.5,
-      '1/4-20': 6.8
+    // Clearance: ISO 273. Nuts: ISO 4032. Metric pitch: ISO 261. Inch: ASME B1.1 and ASME B18.2.8.
+    const FASTENERS = {
+      M1: { major: 1, coarse: 0.25, fine: 0.2, close: 1.1, normal: 1.2, loose: 1.3, nutAF: 2.5, nutT: 0.8 },
+      M2: { major: 2, coarse: 0.4, fine: 0.25, close: 2.2, normal: 2.4, loose: 2.6, nutAF: 4, nutT: 1.6 },
+      M3: { major: 3, coarse: 0.5, fine: 0.35, close: 3.2, normal: 3.4, loose: 3.6, nutAF: 5.5, nutT: 2.4 },
+      M4: { major: 4, coarse: 0.7, fine: 0.5, close: 4.3, normal: 4.5, loose: 4.8, nutAF: 7, nutT: 3.2 },
+      M5: { major: 5, coarse: 0.8, fine: 0.5, close: 5.3, normal: 5.5, loose: 5.8, nutAF: 8, nutT: 4.7 },
+      M6: { major: 6, coarse: 1, fine: 0.75, close: 6.4, normal: 6.6, loose: 7, nutAF: 10, nutT: 5.2 },
+      M8: { major: 8, coarse: 1.25, fine: 1, close: 8.4, normal: 9, loose: 10, nutAF: 13, nutT: 6.8 },
+      M10: { major: 10, coarse: 1.5, fine: 1.25, close: 10.5, normal: 11, loose: 12, nutAF: 16, nutT: 8.4 },
+      M12: { major: 12, coarse: 1.75, fine: 1.5, close: 13, normal: 13.5, loose: 14.5, nutAF: 18, nutT: 10.8 },
+      M14: { major: 14, coarse: 2, fine: 1.5, close: 15, normal: 15.5, loose: 16.5, nutAF: 21, nutT: 12.8 },
+      '#4': { major: 2.845, coarse: 0.635, fine: 0.577, close: 3.0, normal: 3.3, loose: 3.6, nutAF: 6.35, nutT: 2.2 },
+      '#8': { major: 4.166, coarse: 0.794, fine: 0.706, close: 4.4, normal: 4.8, loose: 5.2, nutAF: 8.7, nutT: 3.5 },
+      '#12': { major: 5.486, coarse: 0.794, fine: 0.794, close: 5.7, normal: 6.1, loose: 6.6, nutAF: 11.1, nutT: 4.6 },
+      '1/4': { major: 6.35, coarse: 1.27, fine: 0.907, close: 6.6, normal: 7.1, loose: 7.6, nutAF: 11.1, nutT: 5.3 },
+      '5/16': { major: 7.938, coarse: 1.411, fine: 1.058, close: 8.3, normal: 8.7, loose: 9.4, nutAF: 12.7, nutT: 6.6 },
+      '3/8': { major: 9.525, coarse: 1.588, fine: 1.058, close: 9.9, normal: 10.3, loose: 11.1, nutAF: 14.3, nutT: 7.9 },
+      '1/2': { major: 12.7, coarse: 1.954, fine: 1.27, close: 13.1, normal: 13.5, loose: 14.3, nutAF: 19.1, nutT: 10.7 },
+      '5/8': { major: 15.875, coarse: 2.309, fine: 1.411, close: 16.3, normal: 16.7, loose: 17.5, nutAF: 23.8, nutT: 13.5 }
     };
+    const HOLE_PRESET_DIAMS = {
+      M3: 3.4, M4: 4.5, M5: 5.5, M6: 6.6, '1/4': 7.1
+    };
+    function fastenerHole(id, fit, pitch) {
+      const row = FASTENERS[id];
+      if (!row) return null;
+      const pitchMm = pitch === 'fine' ? row.fine : row.coarse;
+      const clearance = row[fit] || row.normal;
+      const minor = +(row.major - 1.082532 * pitchMm).toFixed(3);
+      return { diameter: clearance, tap: minor, pitch: pitchMm, nutAF: row.nutAF, nutT: row.nutT, major: row.major };
+    }
 
     const TOOL_BANNERS = {
       select: 'Drag parts to stack on top/below, drag any tool window header to move it, or right-click for actions.',
@@ -74,7 +100,8 @@
       isRawUnit = false,
       suffix = '',
       accentClass = 'text-sky-300',
-      onChangeMm
+      onChangeMm,
+      testId
     }) {
       const factor = isRawUnit ? 1 : (unit === 'in' ? 1 / 25.4 : 1);
       const displayVal = +(valueMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
@@ -130,6 +157,7 @@
           </div>
           <input
             type="range"
+            data-testid={testId || ('range-' + label)}
             min={minMm}
             max={maxMm}
             step={stepMm}
@@ -354,14 +382,15 @@
 
       // Indent / Pocket Dip Tool
       const [indentParams, setIndentParams] = useState({
-        shape: 'rect',     // 'rect' | 'pill' | 'circle'
-        profile: 'chamfer', // 'straight' | 'chamfer' | 'rounded'
+        shape: 'rect',
+        profile: 'chamfer',
         w: 32,
         d: 22,
         depth: 4.0,
         edgeRadius: 2.0,
         offsetX: 0,
-        offsetZ: 0
+        offsetZ: 0,
+        offsetY: 0
       });
 
       // Round / Bevel Tool
@@ -379,6 +408,9 @@
 
       // Local Ollama AI Drawer State
       const [ollamaOpen, setOllamaOpen] = useState(false);
+      const [panelsStacked, setPanelsStacked] = useState(() => {
+        try { return localStorage.getItem('snappart.panels') === 'stacked'; } catch (err) { return false; }
+      });
       const [ollamaUrl, setOllamaUrl] = useState('http://localhost:11434');
       const [ollamaModels, setOllamaModels] = useState([]);
       const [selectedModel, setSelectedModel] = useState('');
@@ -462,6 +494,10 @@
       useEffect(() => {
         try { localStorage.setItem('snappart.ai.settings', JSON.stringify(aiSettings)); } catch (err) { /* storage full */ }
       }, [aiSettings]);
+
+      useEffect(() => {
+        try { localStorage.setItem('snappart.panels', panelsStacked ? 'stacked' : 'split'); } catch (err) { /* storage full */ }
+      }, [panelsStacked]);
 
       useEffect(() => {
         let live = true;
@@ -644,7 +680,7 @@
           }
         };
 
-        const onUp = () => {
+        const onUp = (e) => {
           panelResizeRef.current = null;
           const drag = panelDragRef.current;
           if (!drag) return;
@@ -671,6 +707,8 @@
               return prev;
             });
           } else if (drag.targetKey === 'aiPanel') {
+            const hit = e && document.elementFromPoint(e.clientX, e.clientY);
+            if (hit && hit.closest && hit.closest('[data-testid="tools-header"]')) setPanelsStacked(true);
             setAiPanelPos(prev => {
               let snappedX = prev.x;
               let snappedW = prev.w;
@@ -1553,6 +1591,16 @@
             makeArrow('d', 1, new THREE.Vector3(target.x, centerY, target.z + target.d / 2 + 10), new THREE.Euler(Math.PI / 2, 0, 0));
             makeArrow('d', -1, new THREE.Vector3(target.x, centerY, target.z - target.d / 2 - 10), new THREE.Euler(-Math.PI / 2, 0, 0));
             makeArrow('h', 1, new THREE.Vector3(target.x, baseY + target.h + 10, target.z), new THREE.Euler(0, 0, 0));
+            [[1, 1], [1, -1], [-1, 1], [-1, -1]].forEach(([sx, sz]) => {
+              const knob = new THREE.Mesh(
+                new THREE.SphereGeometry(4.2, 12, 12),
+                new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
+              );
+              knob.position.set(target.x + sx * target.w / 2, baseY + target.h, target.z + sz * target.d / 2);
+              knob.userData = { handleType: 'stretchCorner', axis: 'w', dir: 1, sx, sz };
+              gizmoGroup.add(knob);
+              gizmoHandlesRef.current.push(knob);
+            });
           }
         }
 
@@ -1862,9 +1910,13 @@
         };
 
         const onPointerMove = (e) => {
+          window.__snappartLastX = e.clientX;
+          window.__snappartLastY = e.clientY;
           if (!mode) return;
           const dx = e.clientX - prevX;
           const dy = e.clientY - prevY;
+          const fromX = prevX;
+          const fromY = prevY;
           prevX = e.clientX;
           prevY = e.clientY;
           const c = camStateRef.current;
@@ -1906,7 +1958,17 @@
           if (mode === 'slideHandle' && activeHandle && target) {
             if (activeHandle.handleType === 'rotateRing') {
               const axisKey = activeHandle.axisKey;
-              const rawDelta = (dx - dy) * 0.65;
+              const cam = cameraRef.current;
+              const dom = mountRef.current;
+              const rect = dom.getBoundingClientRect();
+              const center = new THREE.Vector3(target.x, (target.y || 0) + target.h / 2, target.z);
+              const projected = center.clone().project(cam);
+              const cx = (projected.x * 0.5 + 0.5) * rect.width + rect.left;
+              const cy = (-projected.y * 0.5 + 0.5) * rect.height + rect.top;
+              let sweep = Math.atan2(e.clientY - cy, e.clientX - cx) - Math.atan2(fromY - cy, fromX - cx);
+              if (sweep > Math.PI) sweep -= Math.PI * 2;
+              if (sweep < -Math.PI) sweep += Math.PI * 2;
+              const rawDelta = sweep * 180 / Math.PI;
               setParts(prev => prev.map(p => {
                 if (p.id !== target.id) return p;
                 let nextVal = (p[axisKey] || 0) + rawDelta;
@@ -1918,20 +1980,50 @@
               }));
             } else if (activeHandle.handleType === 'cutSlide') {
               if (s.cutParams.orientation === 'horizontal') {
-                const maxOff = target.h / 2 - 3;
+                const maxOff = target.h / 2;
                 setCutParams(prev => ({
                   ...prev,
                   offset: +Math.max(-maxOff, Math.min(maxOff, prev.offset - dy * 0.35)).toFixed(1)
                 }));
               } else {
-                const maxOff = target.w / 2 - 4;
+                const maxOff = target.w / 2;
                 setCutParams(prev => ({
                   ...prev,
                   offset: +Math.max(-maxOff, Math.min(maxOff, prev.offset + dx * 0.4)).toFixed(1)
                 }));
               }
-            } else if (activeHandle.handleType === 'stretchArrow') {
-              const delta = (dx - dy) * 0.45 * activeHandle.dir;
+            } else if (activeHandle.handleType === 'stretchArrow' || activeHandle.handleType === 'stretchCorner') {
+              const cam = cameraRef.current;
+              const dom = mountRef.current;
+              const rect = dom.getBoundingClientRect();
+              const axis = activeHandle.axis || 'w';
+              const dir = activeHandle.dir || 1;
+              const worldDir = new THREE.Vector3(axis === 'w' ? dir : 0, axis === 'h' ? dir : 0, axis === 'd' ? dir : 0);
+              const origin = new THREE.Vector3(target.x, (target.y || 0) + target.h / 2, target.z);
+              const a = origin.clone().project(cam);
+              const b = origin.clone().add(worldDir).project(cam);
+              const anx = b.x - a.x;
+              const any = b.y - a.y;
+              const dnx = dx / (rect.width / 2);
+              const dny = -dy / (rect.height / 2);
+              const len2 = anx * anx + any * any || 1;
+              const delta = (dnx * anx + dny * any) / len2;
+              if (activeHandle.handleType === 'stretchCorner') {
+                const scale = Math.max(0.2, 1 + delta / Math.max(target.w, target.d, target.h, 1));
+                setParts(prev => prev.map(p => {
+                  if (p.id !== target.id) return p;
+                  const w = +Math.max(2, p.w * scale).toFixed(1);
+                  const d = +Math.max(2, p.d * scale).toFixed(1);
+                  const h = +Math.max(1, p.h * scale).toFixed(1);
+                  return {
+                    ...p,
+                    w, d, h,
+                    x: +(p.x + (w - p.w) / 2 * (activeHandle.sx || 1)).toFixed(2),
+                    z: +(p.z + (d - p.d) / 2 * (activeHandle.sz || 1)).toFixed(2)
+                  };
+                }));
+                return;
+              }
               setParts(prev => prev.map(p => {
                 if (p.id !== target.id) return p;
                 const oldVal = p[activeHandle.axis];
@@ -1941,6 +2033,11 @@
                 const pair = limits[activeHandle.axis] || [1, 4000];
                 const nextVal = +Math.max(pair[0], Math.min(pair[1], oldVal + delta)).toFixed(1);
                 const actualDelta = nextVal - oldVal;
+                const anchor = dir > 0 ? 1 : -1;
+                const moved = {
+                  x: axis === 'w' ? p.x + actualDelta / 2 * anchor : p.x,
+                  z: axis === 'd' ? p.z + actualDelta / 2 * anchor : p.z
+                };
                 const shift = (value) => value > 0 ? value + actualDelta / 2 : value < 0 ? value - actualDelta / 2 : 0;
                 const updatedFeatures = (s.stretchParams.mode === 'middle' && (activeHandle.axis === 'w' || activeHandle.axis === 'd'))
                   ? p.features.map(f => ({
@@ -1956,7 +2053,7 @@
                       offsetZ: activeHandle.axis === 'd' ? shift(ind.offsetZ || 0) : ind.offsetZ,
                     }))
                   : p.indents;
-                return { ...p, [activeHandle.axis]: nextVal, features: updatedFeatures, indents: updatedIndents };
+                return { ...p, [activeHandle.axis]: nextVal, x: +moved.x.toFixed(2), z: +moved.z.toFixed(2), features: updatedFeatures, indents: updatedIndents };
               }));
             } else if (activeHandle.handleType === 'stretchPlaneSlide') {
               const axis = s.stretchParams.planeAxis;
@@ -3568,6 +3665,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               <div
                 onPointerDown={(e) => startPanelDrag(e, 'inspector', inspectorLayout.x, inspectorLayout.y, inspectorLayout.w)}
                 onDoubleClick={() => setInspectorLayout(prev => ({ ...prev, floating: !prev.floating }))}
+                data-testid="tools-header"
                 title="Drag header to move (drag to screen edge to auto-fit & dock)"
                 className="px-4 py-3 border-b border-slate-800 bg-slate-900/70 flex items-center justify-between cursor-grab active:cursor-grabbing"
               >
@@ -3602,6 +3700,13 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   </button>
                 </div>
               </div>
+              {panelsStacked && (
+                <div data-testid="panel-tabs" className="flex items-center gap-2 px-3 py-1 border-b border-slate-800 bg-slate-950">
+                  <span className="text-[11px] text-sky-300">Tools</span>
+                  <span className="text-[11px] text-purple-300">AI</span>
+                  <button data-testid="split-panels" type="button" onClick={() => setPanelsStacked(false)} className="ml-auto text-[11px] text-slate-400">Split</button>
+                </div>
+              )}
 
               <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
                 {/* ADD / IMPORT TOOL */}
@@ -3864,6 +3969,13 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       >
                         +90° Y
                       </button>
+                      <button
+                        data-testid="rotate-z-90"
+                        onClick={() => updatePartRotation(primaryPart.id, 'rz', (primaryPart.rz || 0) + 90, true)}
+                        className="py-1.5 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 font-mono-num col-span-3"
+                      >
+                        +90° Z
+                      </button>
                     </div>
 
                     <button
@@ -3899,9 +4011,10 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
 
                     <SliderWithInput
                       label={cutParams.orientation === 'horizontal' ? 'Vertical Height Offset' : 'Horizontal Slide Offset'}
+                      testId="cut-offset"
                       valueMm={cutParams.offset}
-                      minMm={cutParams.orientation === 'horizontal' ? -(primaryPart.h / 2 - 3) : -(primaryPart.w / 2 - 4)}
-                      maxMm={cutParams.orientation === 'horizontal' ? (primaryPart.h / 2 - 3) : (primaryPart.w / 2 - 4)}
+                      minMm={cutParams.orientation === 'horizontal' ? -primaryPart.h / 2 : -primaryPart.w / 2}
+                      maxMm={cutParams.orientation === 'horizontal' ? primaryPart.h / 2 : primaryPart.w / 2}
                       unit={unit}
                       accentClass="text-amber-300"
                       onChangeMm={v => setCutParams(p => ({ ...p, offset: +v.toFixed(1) }))}
@@ -3965,6 +4078,53 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       ))}
                     </div>
 
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="text-[11px] text-slate-400">Fastener
+                        <select data-testid="fastener-preset" value={holeParams.preset || 'M4'} onChange={(e) => {
+                          const spec = fastenerHole(e.target.value, holeParams.fit || 'normal', holeParams.pitch || 'coarse');
+                          setHoleParams(p => ({ ...p, preset: e.target.value, diameter: spec ? spec.diameter : p.diameter, pitchMm: spec ? spec.pitch : p.pitchMm }));
+                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                          {Object.keys(FASTENERS).map((id) => <option key={id} value={id}>{id}</option>)}
+                        </select>
+                      </label>
+                      <label className="text-[11px] text-slate-400">Fit
+                        <select data-testid="fastener-fit" value={holeParams.fit || 'normal'} onChange={(e) => {
+                          const spec = fastenerHole(holeParams.preset || 'M4', e.target.value, holeParams.pitch || 'coarse');
+                          setHoleParams(p => ({ ...p, fit: e.target.value, diameter: spec ? (p.tap ? spec.tap : spec.diameter) : p.diameter }));
+                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                          <option value="close">Close</option>
+                          <option value="normal">Normal</option>
+                          <option value="loose">Loose</option>
+                        </select>
+                      </label>
+                      <label className="text-[11px] text-slate-400">Pitch
+                        <select data-testid="fastener-pitch" value={holeParams.pitch || 'coarse'} onChange={(e) => {
+                          const spec = fastenerHole(holeParams.preset || 'M4', holeParams.fit || 'normal', e.target.value);
+                          setHoleParams(p => ({ ...p, pitch: e.target.value, pitchMm: spec ? spec.pitch : p.pitchMm, diameter: p.tap && spec ? spec.tap : p.diameter }));
+                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                          <option value="coarse">Coarse</option>
+                          <option value="fine">Fine</option>
+                        </select>
+                      </label>
+                      <label className="text-[11px] text-slate-400">Shape
+                        <select data-testid="hole-shape" value={holeParams.shape || 'round'} onChange={(e) => setHoleParams(p => ({ ...p, shape: e.target.value, sides: e.target.value === 'polygon' ? (p.sides || 6) : p.sides }))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                          <option value="round">Round</option>
+                          <option value="ellipse">Ellipse</option>
+                          <option value="polygon">Polygon</option>
+                        </select>
+                      </label>
+                    </div>
+                    {(holeParams.shape === 'polygon') && (
+                      <label className="text-[11px] text-slate-400 block">Sides
+                        <select data-testid="hole-sides" value={holeParams.sides || 6} onChange={(e) => setHoleParams(p => ({ ...p, sides: Number(e.target.value) }))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                          {[[3, 'Triangle'], [4, 'Square'], [5, 'Pentagon'], [6, 'Hexagon'], [8, 'Octagon'], [12, '12 sides']].map(([n, name]) => <option key={n} value={n}>{name}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <button data-testid="hole-tap" type="button" onClick={() => {
+                      const spec = fastenerHole(holeParams.preset || 'M4', holeParams.fit || 'normal', holeParams.pitch || 'coarse');
+                      setHoleParams(p => ({ ...p, tap: !p.tap, diameter: spec ? (p.tap ? spec.diameter : spec.tap) : p.diameter }));
+                    }} className="w-full py-1.5 rounded-lg border border-slate-700 text-slate-200">{holeParams.tap ? 'Tap hole (minor diameter)' : 'Clearance hole'}</button>
                     <div>
                       <div className="text-slate-300 font-medium mb-1">Quick Hardware Preset</div>
                       <div className="grid grid-cols-4 gap-1">
@@ -4126,6 +4286,16 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                         unit={unit}
                         accentClass="text-orange-300"
                         onChangeMm={v => setIndentParams(p => ({ ...p, offsetZ: +v.toFixed(1) }))}
+                      />
+                      <SliderWithInput
+                        label="Position Y"
+                        testId="indent-y"
+                        valueMm={indentParams.offsetY || 0}
+                        minMm={0}
+                        maxMm={Math.max(0, primaryPart.h - 1)}
+                        unit={unit}
+                        accentClass="text-orange-300"
+                        onChangeMm={v => setIndentParams(p => ({ ...p, offsetY: +v.toFixed(1) }))}
                       />
                     </div>
 
@@ -4327,7 +4497,8 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               >
                 <div
                   onPointerDown={(e) => startPanelDrag(e, 'aiPanel', aiPanelPos.x, aiPanelPos.y, aiPanelPos.w)}
-                  title="Drag header to move • Drag edges/corner to resize"
+                  data-testid="ai-panel-header"
+                  title="Drag header to move • Drag edges/corner to resize. Drop on the tools header to stack."
                   className="px-3.5 py-2.5 bg-purple-950/50 border-b border-purple-500/30 flex items-center justify-between cursor-grab active:cursor-grabbing shrink-0"
                 >
                   <span className="text-xs font-bold text-purple-200 flex items-center gap-1.5">
@@ -4445,7 +4616,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 <div className="w-full max-w-md glass-panel border border-slate-700 rounded-2xl p-5 shadow-2xl space-y-4">
                   <div className="flex items-center justify-between">
                     <h3 className="text-base font-bold text-white">Print-Ready Export & Bed Check</h3>
-                    <button onClick={() => setShowExportModal(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+                    <button data-testid="close-export" onClick={() => setShowExportModal(false)} className="w-8 h-8 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white text-sm">✕</button>
                   </div>
 
                   <div>

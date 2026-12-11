@@ -293,7 +293,7 @@ describe('SnapPart 3D packaged app', () => {
     const checker3 = spawn('python', [path.join(root, 'tests', 'validate_export.py'), '3mf', mfPath, String(count)], { stdio: 'inherit' });
     await waitExit(checker3);
 
-    await clickText('✕');
+    await clickId('close-export');
     await clickId('open-ai');
     await clickId('ai-settings-open');
     await shot('settings-before-models');
@@ -311,5 +311,68 @@ describe('SnapPart 3D packaged app', () => {
     const model = await $('input[data-testid="ai-model"]').getValue();
     if (model !== 'gemma4:12b') throw new Error('model field is ' + model);
     await shot('settings-models');
+
+    await clickId('tool-rotate');
+    await clickId('rotate-z-90');
+    const rolled = await browser.execute(() => window.SnapPartApp.getParts().find((part) => Math.abs(part.rz || 0) > 1));
+    if (!rolled) throw new Error('Z snap did not rotate a part');
+    await shot('rotate-z');
+
+    await clickId('tool-hole');
+    const fastener = await $('select[data-testid="fastener-preset"]');
+    await fastener.selectByAttribute('value', 'M6');
+    await browser.waitUntil(async () => {
+      const diameter = await browser.execute(() => {
+        const live = document.querySelector('[data-testid="field-Hole Width / Diameter (or Drag Ring)"]');
+        return live ? Number(live.value) : 0;
+      });
+      return Math.abs(diameter - 6.6) < 0.2;
+    }, { timeout: 8000, timeoutMsg: 'M6 normal clearance was not applied' });
+    const shape = await $('select[data-testid="hole-shape"]');
+    await shape.selectByAttribute('value', 'polygon');
+    const sides = await $('select[data-testid="hole-sides"]');
+    await sides.selectByAttribute('value', '6');
+    await shot('hole-fastener');
+
+    await clickId('tool-cut');
+    const cut = await $('[data-testid="cut-offset"]');
+    const span = await browser.execute(() => {
+      const slider = document.querySelector('[data-testid="cut-offset"]');
+      const part = window.SnapPartApp.getParts()[0];
+      return { min: Number(slider.min), max: Number(slider.max), width: part.w };
+    });
+    if (!(span.max > 8 && span.min < -8)) throw new Error('cut slider does not cover the part: ' + JSON.stringify(span));
+    await shot('cut-full-span');
+
+    await clickId('tool-indent');
+    const indentY = await $('[data-testid="indent-y"]');
+    await indentY.setValue('3');
+    await shot('indent-y');
+
+    await clickId('tool-stretch');
+    await shot('stretch-handles');
+
+    const landing = await browser.execute(() => {
+      const hollow = window.SnapPartApp.getParts().find((part) => part.hollow);
+      if (!hollow || !window.SnapPartMesh.placeDrag) return null;
+      const probe = { id: 'probe', name: 'probe', w: 6, d: 6, h: 4, y: 0, shape: 'box' };
+      return window.SnapPartMesh.placeDrag(probe, hollow.x, hollow.z, [hollow], { stackMode: 'top', magnetSnap: false });
+    });
+    if (!landing || landing.y <= 0 || landing.y > 8) throw new Error('hollow landing height was ' + JSON.stringify(landing));
+    await shot('hollow-landing');
+
+    await clickId('open-ai');
+    const aiHead = await $('[data-testid="ai-panel-header"]');
+    const toolsHead = await $('[data-testid="tools-header"]');
+    await browser.action('pointer')
+      .move({ origin: aiHead, x: 0, y: 0 })
+      .down({ button: 0 })
+      .pause(80)
+      .move({ origin: toolsHead, x: 0, y: 0, duration: 400 })
+      .up({ button: 0 })
+      .perform();
+    const tabs = await $('[data-testid="panel-tabs"]');
+    await tabs.waitForDisplayed({ timeout: 8000 });
+    await shot('docked-panels');
   });
 });
