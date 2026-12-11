@@ -1,0 +1,8 @@
+three.js r128
+React 18.3.1
+ReactDOM 18.3.1
+Babel standalone 7.26.4
+fflate 0.8.2
+Tailwind browser build saved from cdn.tailwindcss.com on 2026-12-11
+manifold-3d 2.5.1
+STLLoader, 3MFLoader, and OBJLoader from three.js r128 examples

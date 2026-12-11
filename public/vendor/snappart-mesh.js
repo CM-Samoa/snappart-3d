@@ -1,0 +1,1098 @@
+/* SnapPart 3D mesh import, solids, and export. Copyright 2026 CM Polvado. Apache-2.0. */
+(function (root) {
+  'use strict';
+
+  const UNIT_TO_MM = {
+    micron: 0.001,
+    millimeter: 1,
+    centimeter: 10,
+    inch: 25.4,
+    foot: 304.8,
+    meter: 1000,
+  };
+
+  const cache = new Map();
+
+  function wasmApi() {
+    return root.SnapPartWasm || null;
+  }
+
+  function isReady() {
+    return !!wasmApi();
+  }
+
+  function bucket() {
+    const items = [];
+    return {
+      keep(value) {
+        if (value) items.push(value);
+        return value;
+      },
+      free() {
+        for (let i = items.length - 1; i >= 0; i--) {
+          try { items[i].delete(); } catch (err) { /* already released */ }
+        }
+        items.length = 0;
+      },
+    };
+  }
+
+  function rotateXYZ(x, y, z, rxDeg, ryDeg, rzDeg) {
+    const rx = (rxDeg || 0) * Math.PI / 180;
+    const ry = (ryDeg || 0) * Math.PI / 180;
+    const rz = (rzDeg || 0) * Math.PI / 180;
+    const a = Math.cos(rx);
+    const b = Math.sin(rx);
+    const c = Math.cos(ry);
+    const d = Math.sin(ry);
+    const e = Math.cos(rz);
+    const f = Math.sin(rz);
+    const ae = a * e;
+    const af = a * f;
+    const be = b * e;
+    const bf = b * f;
+    const m00 = c * e;
+    const m01 = -c * f;
+    const m02 = d;
+    const m10 = af + be * d;
+    const m11 = ae - bf * d;
+    const m12 = -b * c;
+    const m20 = bf - ae * d;
+    const m21 = be + af * d;
+    const m22 = a * c;
+    return [
+      m00 * x + m01 * y + m02 * z,
+      m10 * x + m11 * y + m12 * z,
+      m20 * x + m21 * y + m22 * z,
+    ];
+  }
+
+  function rotateXYZInverse(x, y, z, rxDeg, ryDeg, rzDeg) {
+    const rx = (rxDeg || 0) * Math.PI / 180;
+    const ry = (ryDeg || 0) * Math.PI / 180;
+    const rz = (rzDeg || 0) * Math.PI / 180;
+    const a = Math.cos(rx);
+    const b = Math.sin(rx);
+    const c = Math.cos(ry);
+    const d = Math.sin(ry);
+    const e = Math.cos(rz);
+    const f = Math.sin(rz);
+    const ae = a * e;
+    const af = a * f;
+    const be = b * e;
+    const bf = b * f;
+    const m00 = c * e;
+    const m01 = -c * f;
+    const m02 = d;
+    const m10 = af + be * d;
+    const m11 = ae - bf * d;
+    const m12 = -b * c;
+    const m20 = bf - ae * d;
+    const m21 = be + af * d;
+    const m22 = a * c;
+    return [
+      m00 * x + m10 * y + m20 * z,
+      m01 * x + m11 * y + m21 * z,
+      m02 * x + m12 * y + m22 * z,
+    ];
+  }
+
+  function worldToLocal(part, point) {
+    const cx = part.x || 0;
+    const cy = (part.y || 0) + part.h / 2;
+    const cz = part.z || 0;
+    return rotateXYZInverse(point.x - cx, point.y - cy, point.z - cz, part.rx, part.ry, part.rz);
+  }
+
+  function checksum(arr) {
+    let hash = 2166136261;
+    const step = Math.max(1, Math.floor((arr ? arr.length : 0) / 80));
+    const data = arr || [];
+    for (let i = 0; i < data.length; i += step) {
+      hash ^= Math.round((data[i] || 0) * 1000);
+      hash = Math.imul(hash, 16777619);
+    }
+    return hash >>> 0;
+  }
+
+  function signature(part) {
+    const mesh = part.mesh;
+    return JSON.stringify({
+      shape: part.shape,
+      w: part.w,
+      d: part.d,
+      h: part.h,
+      features: part.features || [],
+      indents: part.indents || [],
+      hollow: part.hollow || null,
+      bevel: part.bevel || null,
+      pins: part.pins || [],
+      len: mesh ? mesh.positions.length : 0,
+      sum: mesh ? checksum(mesh.positions) : 0,
+      idx: mesh ? checksum(mesh.indices || []) : 0,
+    });
+  }
+
+  function remember(key, value) {
+    cache.set(key, value);
+    if (cache.size > 24) {
+      const oldest = cache.keys().next().value;
+      cache.delete(oldest);
+    }
+    return value;
+  }
+
+  function signedVolume(positions, indices) {
+    let volume = 0;
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i] * 3;
+      const b = indices[i + 1] * 3;
+      const c = indices[i + 2] * 3;
+      const ax = positions[a], ay = positions[a + 1], az = positions[a + 2];
+    const bx = positions[b], by = positions[b + 1], bz = positions[b + 2];
+    const cx = positions[c], cy = positions[c + 1], cz = positions[c + 2];
+    volume += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+    }
+    return volume / 6;
+  }
+
+  function extract(solid) {
+    if (!solid || solid.isEmpty()) return null;
+    const mesh = solid.getMesh();
+    const stride = mesh.numProp || 3;
+    const src = mesh.vertProperties;
+    const positions = new Float32Array(mesh.numVert * 3);
+    for (let i = 0; i < mesh.numVert; i++) {
+      positions[i * 3] = src[i * stride];
+      positions[i * 3 + 1] = src[i * stride + 1];
+      positions[i * 3 + 2] = src[i * stride + 2];
+    }
+    const indices = new Uint32Array(mesh.triVerts);
+    if (signedVolume(positions, indices) < 0) {
+      for (let i = 0; i < indices.length; i += 3) {
+        const swap = indices[i + 1];
+        indices[i + 1] = indices[i + 2];
+        indices[i + 2] = swap;
+      }
+    }
+    return { positions, indices };
+  }
+
+  function cylY(Manifold, track, height, radiusLow, radiusHigh, yCenter, x, z, segments) {
+    let shape = track.keep(Manifold.cylinder(height, radiusLow, radiusHigh, segments || 48, true));
+    shape = track.keep(shape.rotate(90, 0, 0));
+    shape = track.keep(shape.translate([x || 0, yCenter, z || 0]));
+    return shape;
+  }
+
+  function baseSolid(part, Manifold, track) {
+    const w = part.w;
+    const h = part.h;
+    const d = part.d;
+    if (part.shape === 'mesh' && part.mesh && part.mesh.positions && part.mesh.positions.length >= 9) {
+      const src = part.mesh.positions;
+      const sx = part.base && part.base.w ? w / part.base.w : 1;
+      const sy = part.base && part.base.h ? h / part.base.h : 1;
+      const sz = part.base && part.base.d ? d / part.base.d : 1;
+      const positions = new Float32Array(src.length);
+      for (let i = 0; i < src.length; i += 3) {
+        positions[i] = src[i] * sx;
+        positions[i + 1] = src[i + 1] * sy;
+        positions[i + 2] = src[i + 2] * sz;
+      }
+      let indices = part.mesh.indices;
+      if (!indices || !indices.length) {
+        indices = new Uint32Array(positions.length / 3);
+        for (let i = 0; i < indices.length; i++) indices[i] = i;
+      }
+      const mesh = new wasmApi().Mesh({
+        numProp: 3,
+        vertProperties: positions,
+        triVerts: indices instanceof Uint32Array ? indices : new Uint32Array(indices),
+      });
+      return track.keep(Manifold.ofMesh(mesh));
+    }
+    if (part.shape === 'cylinder') {
+      const radius = Math.min(w, d) / 2;
+      return cylY(Manifold, track, h, radius, radius, h / 2, 0, 0, 64);
+    }
+    if (part.shape === 'tube') {
+      const radius = Math.min(w, d) / 2;
+      const inner = Math.max(0.8, radius * 0.56);
+      const outer = cylY(Manifold, track, h, radius, radius, h / 2, 0, 0, 64);
+      const hole = cylY(Manifold, track, h + 2, inner, inner, h / 2, 0, 0, 48);
+      return track.keep(outer.subtract(hole));
+    }
+    if (part.shape === 'bracket') {
+      const t = Math.max(1.2, Math.min(8, h * 0.35, d * 0.35, h * 0.8, d * 0.8));
+      let foot = track.keep(Manifold.cube([w, t, d], true));
+      foot = track.keep(foot.translate([0, t / 2, 0]));
+      let wall = track.keep(Manifold.cube([w, h, t], true));
+      wall = track.keep(wall.translate([0, h / 2, -d / 2 + t / 2]));
+      return track.keep(foot.add(wall));
+    }
+    let box = track.keep(Manifold.cube([w, h, d], true));
+    box = track.keep(box.translate([0, h / 2, 0]));
+    return box;
+  }
+
+  function chamferBox(solid, part, radius, Manifold, track) {
+    const w = part.w;
+    const h = part.h;
+    const d = part.d;
+    const r = Math.max(0.2, Math.min(radius, w * 0.2, d * 0.2, h * 0.35));
+    const s2 = r * Math.SQRT2;
+    const cutters = [
+      [w + 2, s2, s2, 45, 0, 0, 0, h, d / 2],
+      [w + 2, s2, s2, 45, 0, 0, 0, h, -d / 2],
+      [w + 2, s2, s2, 45, 0, 0, 0, 0, d / 2],
+      [w + 2, s2, s2, 45, 0, 0, 0, 0, -d / 2],
+      [s2, s2, d + 2, 0, 0, 45, w / 2, h, 0],
+      [s2, s2, d + 2, 0, 0, 45, -w / 2, h, 0],
+      [s2, s2, d + 2, 0, 0, 45, w / 2, 0, 0],
+      [s2, s2, d + 2, 0, 0, 45, -w / 2, 0, 0],
+      [s2, h + 2, s2, 0, 45, 0, w / 2, h / 2, d / 2],
+      [s2, h + 2, s2, 0, 45, 0, w / 2, h / 2, -d / 2],
+      [s2, h + 2, s2, 0, 45, 0, -w / 2, h / 2, d / 2],
+      [s2, h + 2, s2, 0, 45, 0, -w / 2, h / 2, -d / 2],
+    ];
+    let current = solid;
+    for (let i = 0; i < cutters.length; i++) {
+      const spec = cutters[i];
+      let cutter = track.keep(Manifold.cube([spec[0], spec[1], spec[2]], true));
+      cutter = track.keep(cutter.rotate(spec[3], spec[4], spec[5]));
+      cutter = track.keep(cutter.translate([spec[6], spec[7], spec[8]]));
+      const next = track.keep(current.subtract(cutter));
+      if (!next.isEmpty()) current = next;
+    }
+    return current;
+  }
+
+  function roundBox(solid, part, radius, Manifold, track) {
+    const w = part.w;
+    const h = part.h;
+    const d = part.d;
+    const r = Math.max(0.3, Math.min(radius, w * 0.2, d * 0.2, h * 0.3));
+    const edges = [
+      { size: [w + 2, r, r], pos: [0, h - r / 2, d / 2 - r / 2], cyl: [0, h - r, d / 2 - r], along: 'x' },
+      { size: [w + 2, r, r], pos: [0, h - r / 2, -d / 2 + r / 2], cyl: [0, h - r, -d / 2 + r], along: 'x' },
+      { size: [w + 2, r, r], pos: [0, r / 2, d / 2 - r / 2], cyl: [0, r, d / 2 - r], along: 'x' },
+      { size: [w + 2, r, r], pos: [0, r / 2, -d / 2 + r / 2], cyl: [0, r, -d / 2 + r], along: 'x' },
+      { size: [r, r, d + 2], pos: [w / 2 - r / 2, h - r / 2, 0], cyl: [w / 2 - r, h - r, 0], along: 'z' },
+      { size: [r, r, d + 2], pos: [-w / 2 + r / 2, h - r / 2, 0], cyl: [-w / 2 + r, h - r, 0], along: 'z' },
+      { size: [r, r, d + 2], pos: [w / 2 - r / 2, r / 2, 0], cyl: [w / 2 - r, r, 0], along: 'z' },
+      { size: [r, r, d + 2], pos: [-w / 2 + r / 2, r / 2, 0], cyl: [-w / 2 + r, r, 0], along: 'z' },
+      { size: [r, h + 2, r], pos: [w / 2 - r / 2, h / 2, d / 2 - r / 2], cyl: [w / 2 - r, h / 2, d / 2 - r], along: 'y' },
+      { size: [r, h + 2, r], pos: [w / 2 - r / 2, h / 2, -d / 2 + r / 2], cyl: [w / 2 - r, h / 2, -d / 2 + r], along: 'y' },
+      { size: [r, h + 2, r], pos: [-w / 2 + r / 2, h / 2, d / 2 - r / 2], cyl: [-w / 2 + r, h / 2, d / 2 - r], along: 'y' },
+      { size: [r, h + 2, r], pos: [-w / 2 + r / 2, h / 2, -d / 2 + r / 2], cyl: [-w / 2 + r, h / 2, -d / 2 + r], along: 'y' },
+    ];
+    let current = solid;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i];
+      let block = track.keep(Manifold.cube(edge.size, true));
+      block = track.keep(block.translate([edge.pos[0], edge.pos[1], edge.pos[2]]));
+      const length = edge.along === 'x' ? w + 4 : edge.along === 'z' ? d + 4 : h + 4;
+      let round = track.keep(Manifold.cylinder(length, r, r, 24, true));
+      if (edge.along === 'x') round = track.keep(round.rotate(0, 90, 0));
+      if (edge.along === 'y') round = track.keep(round.rotate(90, 0, 0));
+      round = track.keep(round.translate([edge.cyl[0], edge.cyl[1], edge.cyl[2]]));
+      const cutter = track.keep(block.subtract(round));
+      if (cutter.isEmpty()) continue;
+      const next = track.keep(current.subtract(cutter));
+      if (!next.isEmpty()) current = next;
+    }
+    return current;
+  }
+
+  function applyBevel(solid, part, Manifold, track) {
+    if (!part.bevel || part.shape === 'mesh') return solid;
+    const radius = Number(part.bevel.radius) || 0;
+    if (radius <= 0) return solid;
+    if (part.shape === 'box') {
+      return part.bevel.style === 'round'
+        ? roundBox(solid, part, radius, Manifold, track)
+        : chamferBox(solid, part, radius, Manifold, track);
+    }
+    const r = Math.max(0.3, Math.min(radius, Math.min(part.w, part.d) * 0.15, part.h * 0.3));
+    const radiusOuter = Math.min(part.w, part.d) / 2;
+    if (part.shape === 'cylinder' || part.shape === 'tube') {
+      let current = solid;
+      [part.h - r, r].forEach((y) => {
+        let ring = cylY(Manifold, track, r * 2, radiusOuter + r, radiusOuter + r, y, 0, 0, 48);
+        let keep = cylY(Manifold, track, r * 4, Math.max(0.4, radiusOuter - r), Math.max(0.4, radiusOuter - r), y, 0, 0, 48);
+        const cutter = track.keep(ring.subtract(keep));
+        if (!cutter.isEmpty()) {
+          const next = track.keep(current.subtract(cutter));
+          if (!next.isEmpty()) current = next;
+        }
+      });
+      return current;
+    }
+    return chamferBox(solid, part, radius, Manifold, track);
+  }
+
+  function applyHollow(solid, part, Manifold, track) {
+    if (!part.hollow) return solid;
+    const wall = Math.max(0.8, Math.min(part.hollow.wall || 2.4, part.w * 0.45, part.d * 0.45, part.h * 0.8));
+    const iw = Math.max(0.4, part.w - 2 * wall);
+    const id = Math.max(0.4, part.d - 2 * wall);
+    const cutterH = part.h - wall + 2;
+    let inner = track.keep(Manifold.cube([iw, cutterH, id], true));
+    inner = track.keep(inner.translate([0, wall + cutterH / 2, 0]));
+    let current = track.keep(solid.subtract(inner));
+    if (current.isEmpty()) return solid;
+    if (part.hollow.mode === 'rib') {
+      const count = Math.max(1, Math.min(8, Math.round(part.hollow.ribCount || 3)));
+      const ribT = Math.min(2.4, iw * 0.35);
+      for (let i = 1; i <= count; i++) {
+        const rx = -iw / 2 + (iw / (count + 1)) * i;
+        let rib = track.keep(Manifold.cube([ribT, Math.max(0.8, part.h - wall * 0.4), Math.max(0.8, part.d - wall)], true));
+        rib = track.keep(rib.translate([rx, (part.h - wall * 0.4) / 2 + wall * 0.15, 0]));
+        const next = track.keep(current.add(rib));
+        if (!next.isEmpty()) current = next;
+      }
+    }
+    return current;
+  }
+
+  function applyIndents(solid, part, Manifold, track) {
+    const indents = part.indents || [];
+    let current = solid;
+    for (let n = 0; n < indents.length; n++) {
+      const ind = indents[n];
+      const iw = Math.min(part.w - 1, Math.max(1, ind.w || 4));
+      const idp = Math.min(part.d - 1, Math.max(1, ind.d || 4));
+      const depth = Math.min(part.h - 0.4, Math.max(0.4, ind.depth || 1));
+      const maxX = Math.max(0, part.w / 2 - iw / 2);
+      const maxZ = Math.max(0, part.d / 2 - idp / 2);
+      const ox = Math.max(-maxX, Math.min(maxX, ind.offsetX || 0));
+      const oz = Math.max(-maxZ, Math.min(maxZ, ind.offsetZ || 0));
+      const er = Math.max(0, Math.min(ind.edgeRadius || 0, iw * 0.45, idp * 0.45, depth * 0.8));
+      let cutter = null;
+      if (ind.shape === 'circle' || (ind.shape === 'pill' && Math.abs(iw - idp) < 0.8)) {
+        const radius = Math.min(iw, idp) / 2;
+        cutter = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox, oz, 40);
+      } else if (ind.shape === 'pill') {
+        const alongX = iw >= idp;
+        const radius = (alongX ? idp : iw) / 2;
+        const span = Math.max(0.2, Math.abs(iw - idp));
+        let mid = track.keep(Manifold.cube([alongX ? span : radius * 2, depth + 1.2, alongX ? radius * 2 : span], true));
+        mid = track.keep(mid.translate([ox, part.h - depth / 2 + 0.5, oz]));
+        const endA = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox + (alongX ? -span / 2 : 0), oz + (alongX ? 0 : -span / 2), 32);
+        const endB = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox + (alongX ? span / 2 : 0), oz + (alongX ? 0 : span / 2), 32);
+        cutter = track.keep(mid.add(endA).add(endB));
+      } else if ((ind.profile === 'chamfer' || ind.profile === 'rounded') && er >= 0.2) {
+        const shrink = ind.profile === 'rounded' ? er * 0.85 : er;
+        const bw = Math.max(0.6, iw - shrink * 2);
+        const bd = Math.max(0.6, idp - shrink * 2);
+        let bottom = track.keep(Manifold.cube([bw, 0.3, bd], true));
+        bottom = track.keep(bottom.translate([ox, part.h - depth, oz]));
+        let top = track.keep(Manifold.cube([iw, 0.3, idp], true));
+        top = track.keep(top.translate([ox, part.h + 0.15, oz]));
+        if (ind.profile === 'rounded') {
+          let mid = track.keep(Manifold.cube([(bw + iw) / 2, 0.3, (bd + idp) / 2], true));
+          mid = track.keep(mid.translate([ox, part.h - depth * 0.45, oz]));
+          cutter = track.keep(Manifold.hull([bottom, mid, top]));
+        } else {
+          cutter = track.keep(Manifold.hull([bottom, top]));
+        }
+      } else {
+        cutter = track.keep(Manifold.cube([iw, depth + 1.2, idp], true));
+        cutter = track.keep(cutter.translate([ox, part.h - depth / 2 + 0.5, oz]));
+      }
+      if (cutter && !cutter.isEmpty()) {
+        const next = track.keep(current.subtract(cutter));
+        if (!next.isEmpty()) current = next;
+      }
+    }
+    return current;
+  }
+
+  function applyHoles(solid, part, Manifold, track) {
+    const features = part.features || [];
+    let current = solid;
+    for (let n = 0; n < features.length; n++) {
+      const feat = features[n];
+      const diam = Math.max(0.6, Number(feat.diameter) || 4);
+      const radius = diam / 2;
+      const maxX = Math.max(0, part.w / 2 - radius - 0.2);
+      const maxZ = Math.max(0, part.d / 2 - radius - 0.2);
+      const ox = Math.max(-maxX, Math.min(maxX, feat.offsetX || 0));
+      const oz = Math.max(-maxZ, Math.min(maxZ, feat.offsetZ || 0));
+      const type = feat.type || 'through';
+      if (type === 'boss') {
+        const bossH = 8;
+        const outer = Math.max(radius + 1.2, diam * 1.15);
+        const boss = cylY(Manifold, track, bossH, outer, outer * 1.05, part.h + bossH / 2, ox, oz, 32);
+        current = track.keep(current.add(boss));
+        const holeH = bossH - 1.2;
+        const hole = cylY(Manifold, track, holeH, radius, radius, part.h + 1.4 + holeH / 2, ox, oz, 32);
+        const next = track.keep(current.subtract(hole));
+        if (!next.isEmpty()) current = next;
+        continue;
+      }
+      let cutter;
+      if (type === 'slot') {
+        const length = Math.max(diam + 1, diam * 2.2);
+        const span = Math.max(0.2, length - diam);
+        let mid = track.keep(Manifold.cube([span, part.h + 2, diam], true));
+        mid = track.keep(mid.translate([ox, part.h / 2, oz]));
+        const left = cylY(Manifold, track, part.h + 2, radius, radius, part.h / 2, ox - span / 2, oz, 32);
+        const right = cylY(Manifold, track, part.h + 2, radius, radius, part.h / 2, ox + span / 2, oz, 32);
+        cutter = track.keep(mid.add(left).add(right));
+      } else {
+        cutter = cylY(Manifold, track, part.h + 2, radius, radius, part.h / 2, ox, oz, 48);
+        if (type === 'countersink') {
+          const sinkH = Math.min(part.h * 0.4, Math.max(0.8, diam * 0.45));
+          const outerR = Math.max(radius + 0.6, diam * 0.85);
+          const cone = cylY(Manifold, track, sinkH, radius, outerR, part.h - sinkH / 2 + 0.15, ox, oz, 40);
+          cutter = track.keep(cutter.add(cone));
+        }
+      }
+      const next = track.keep(current.subtract(cutter));
+      if (!next.isEmpty()) current = next;
+    }
+    return current;
+  }
+
+  function applyPins(solid, part, Manifold, track) {
+    const pins = part.pins || [];
+    let current = solid;
+    for (let i = 0; i < pins.length; i++) {
+      const pin = pins[i];
+      let shape = track.keep(Manifold.cylinder(7, 2.3, 2.1, 16, true));
+      if (pin.axis === 'y') shape = track.keep(shape.rotate(0, 0, 90));
+      else shape = track.keep(shape.rotate(90, 0, 0));
+      shape = track.keep(shape.translate([pin.x || 0, pin.y || 0, pin.z || 0]));
+      const next = track.keep(current.add(shape));
+      if (!next.isEmpty()) current = next;
+    }
+    return current;
+  }
+
+  function buildFresh(part) {
+    const wasm = wasmApi();
+    if (!wasm) return null;
+    const Manifold = wasm.Manifold;
+    const track = bucket();
+    try {
+      let solid = baseSolid(part, Manifold, track);
+      if (!solid || solid.isEmpty()) return null;
+      solid = applyBevel(solid, part, Manifold, track);
+      solid = applyHollow(solid, part, Manifold, track);
+      solid = applyIndents(solid, part, Manifold, track);
+      solid = applyHoles(solid, part, Manifold, track);
+      solid = applyPins(solid, part, Manifold, track);
+      const baked = extract(solid);
+      return baked;
+    } catch (err) {
+      root.SnapPartMeshError = err && err.message ? String(err.message) : 'solid-failed';
+      return null;
+    } finally {
+      track.free();
+    }
+  }
+
+  function buildLocal(part) {
+    if (!part || !isReady()) return null;
+    const key = signature(part);
+    if (cache.has(key)) return cache.get(key);
+    const baked = buildFresh(part);
+    if (!baked) return null;
+    return remember(key, baked);
+  }
+
+  function localToWorld(part, x, y, z) {
+    const shifted = rotateXYZ(x, y - part.h / 2, z, part.rx, part.ry, part.rz);
+    return [
+      shifted[0] + (part.x || 0),
+      shifted[1] + (part.y || 0) + part.h / 2,
+      shifted[2] + (part.z || 0),
+    ];
+  }
+
+  function worldTriangles(part, local) {
+    const tris = [];
+    const positions = local.positions;
+    const indices = local.indices;
+    for (let i = 0; i < indices.length; i += 3) {
+      const face = [];
+      let area = 0;
+      for (let k = 0; k < 3; k++) {
+        const vi = indices[i + k] * 3;
+        face.push(localToWorld(part, positions[vi], positions[vi + 1], positions[vi + 2]));
+      }
+      const abx = face[1][0] - face[0][0];
+      const aby = face[1][1] - face[0][1];
+      const abz = face[1][2] - face[0][2];
+      const acx = face[2][0] - face[0][0];
+      const acy = face[2][1] - face[0][1];
+      const acz = face[2][2] - face[0][2];
+      area = Math.hypot(aby * acz - abz * acy, abz * acx - abx * acz, abx * acy - aby * acx);
+      if (area > 1e-8) tris.push(face);
+    }
+    return tris;
+  }
+
+  function toZUp(point) {
+    return [point[0], -point[2], point[1]];
+  }
+
+  function faceNormal(a, b, c) {
+    const ux = b[0] - a[0];
+    const uy = b[1] - a[1];
+    const uz = b[2] - a[2];
+    const vx = c[0] - a[0];
+    const vy = c[1] - a[1];
+    const vz = c[2] - a[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    return [nx / len, ny / len, nz / len];
+  }
+
+  function collectTriangles(parts) {
+    const all = [];
+    (parts || []).forEach((part) => {
+      const local = buildLocal(part);
+      if (!local) return;
+      worldTriangles(part, local).forEach((face) => {
+        all.push([toZUp(face[0]), toZUp(face[1]), toZUp(face[2])]);
+      });
+    });
+    return all;
+  }
+
+  function exportSTL(parts) {
+    const tris = collectTriangles(parts);
+    if (!tris.length) return null;
+    const buffer = new ArrayBuffer(84 + tris.length * 50);
+    const view = new DataView(buffer);
+    const header = 'SnapPart 3D binary STL';
+    for (let i = 0; i < 80; i++) view.setUint8(i, i < header.length ? header.charCodeAt(i) : 0);
+    view.setUint32(80, tris.length, true);
+    let offset = 84;
+    tris.forEach((face) => {
+      const normal = faceNormal(face[0], face[1], face[2]);
+      view.setFloat32(offset, normal[0], true);
+      view.setFloat32(offset + 4, normal[1], true);
+      view.setFloat32(offset + 8, normal[2], true);
+      for (let v = 0; v < 3; v++) {
+        view.setFloat32(offset + 12 + v * 12, face[v][0], true);
+        view.setFloat32(offset + 16 + v * 12, face[v][1], true);
+        view.setFloat32(offset + 20 + v * 12, face[v][2], true);
+      }
+      view.setUint16(offset + 48, 0, true);
+      offset += 50;
+    });
+    return new Uint8Array(buffer);
+  }
+
+  function num(value) {
+    if (!Number.isFinite(value)) return '0';
+    const rounded = Math.round(value * 10000) / 10000;
+    return String(rounded);
+  }
+
+  function export3MF(parts) {
+    const fflate = root.fflate;
+    if (!fflate || !fflate.zipSync) return null;
+    const objects = [];
+    (parts || []).forEach((part) => {
+      const local = buildLocal(part);
+      if (!local) return;
+      const positions = local.positions;
+      const indices = local.indices;
+      const verts = [];
+      const tris = [];
+      const map = new Map();
+      function addVertex(x, y, z) {
+        const point = localToWorld(part, x, y, z);
+        const file = toZUp(point);
+        const key = num(file[0]) + ' ' + num(file[1]) + ' ' + num(file[2]);
+        if (map.has(key)) return map.get(key);
+        const id = verts.length;
+        verts.push(file);
+        map.set(key, id);
+        return id;
+      }
+      for (let i = 0; i < indices.length; i += 3) {
+        const ids = [];
+        for (let k = 0; k < 3; k++) {
+          const vi = indices[i + k] * 3;
+          ids.push(addVertex(positions[vi], positions[vi + 1], positions[vi + 2]));
+        }
+        if (ids[0] !== ids[1] && ids[1] !== ids[2] && ids[0] !== ids[2]) tris.push(ids);
+      }
+      if (tris.length) objects.push({ verts, tris });
+    });
+    if (!objects.length) return null;
+    let resources = '';
+    let build = '';
+    objects.forEach((object, index) => {
+      const id = index + 1;
+      let vertices = '';
+      object.verts.forEach((vertex) => {
+        vertices += '<vertex x="' + num(vertex[0]) + '" y="' + num(vertex[1]) + '" z="' + num(vertex[2]) + '"/>';
+      });
+      let triangles = '';
+      object.tris.forEach((tri) => {
+        triangles += '<triangle v1="' + tri[0] + '" v2="' + tri[1] + '" v3="' + tri[2] + '"/>';
+      });
+      resources += '<object id="' + id + '" type="model"><mesh><vertices>' + vertices + '</vertices><triangles>' + triangles + '</triangles></mesh></object>';
+      build += '<item objectid="' + id + '"/>';
+    });
+    const model = '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">' +
+      '<metadata name="Application">SnapPart 3D</metadata>' +
+      '<metadata name="Title">SnapPart 3D</metadata>' +
+      '<resources>' + resources + '</resources><build>' + build + '</build></model>';
+    const contentTypes = '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>' +
+      '</Types>';
+    const rels = '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>' +
+      '</Relationships>';
+    const files = {};
+    files['[Content_Types].xml'] = fflate.strToU8(contentTypes);
+    files['_rels/.rels'] = fflate.strToU8(rels);
+    files['3D/3dmodel.model'] = fflate.strToU8(model);
+    return fflate.zipSync(files);
+  }
+
+  function meshPartFromSolid(solid, name, color, anchor) {
+    const baked = extract(solid);
+    if (!baked) return null;
+    let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    const pos = baked.positions;
+    for (let i = 0; i < pos.length; i += 3) {
+      minX = Math.min(minX, pos[i]); maxX = Math.max(maxX, pos[i]);
+      minY = Math.min(minY, pos[i + 1]); maxY = Math.max(maxY, pos[i + 1]);
+      minZ = Math.min(minZ, pos[i + 2]); maxZ = Math.max(maxZ, pos[i + 2]);
+    }
+    const cx = (minX + maxX) / 2;
+    const cz = (minZ + maxZ) / 2;
+    const w = Math.max(0.2, maxX - minX);
+    const h = Math.max(0.2, maxY - minY);
+    const d = Math.max(0.2, maxZ - minZ);
+    const positions = [];
+    for (let i = 0; i < pos.length; i += 3) {
+      positions.push(pos[i] - cx, pos[i + 1] - minY, pos[i + 2] - cz);
+    }
+    const off = rotateXYZ(cx, 0, cz, anchor.rx, anchor.ry, anchor.rz);
+    return {
+      name,
+      shape: 'mesh',
+      w, h, d,
+      x: (anchor.x || 0) + off[0],
+      y: anchor.dropToBed ? 0 : (anchor.y || 0) + minY,
+      z: (anchor.z || 0) + off[2],
+      rx: anchor.rx || 0,
+      ry: anchor.ry || 0,
+      rz: anchor.rz || 0,
+      color,
+      bevel: null,
+      hollow: null,
+      features: [],
+      indents: [],
+      pins: [],
+      base: { w, h, d },
+      mesh: { positions, indices: Array.from(baked.indices) },
+    };
+  }
+
+  function splitPart(part, params) {
+    const wasm = wasmApi();
+    if (!wasm || !part) return null;
+    const Manifold = wasm.Manifold;
+    const track = bucket();
+    try {
+      const local = buildLocal(part);
+      if (!local) return null;
+      const mesh = new wasm.Mesh({
+        numProp: 3,
+        vertProperties: local.positions,
+        triVerts: local.indices,
+      });
+      let solid = track.keep(Manifold.ofMesh(mesh));
+      const horizontal = params.orientation === 'horizontal';
+      const offset = Number(params.offset) || 0;
+      const normal = horizontal ? [0, 1, 0] : [1, 0, 0];
+      const plane = horizontal ? part.h / 2 + offset : offset;
+      const halves = solid.splitByPlane(normal, plane);
+      halves.forEach((half) => track.keep(half));
+      const positive = halves[0];
+      const negative = halves[1];
+      if (!positive || !negative || positive.isEmpty() || negative.isEmpty()) return null;
+      let topOrRight = positive;
+      let bottomOrLeft = negative;
+      if (params.joint !== 'none') {
+        const count = Math.max(1, Math.min(6, Math.round(params.pinCount || 2)));
+        const clearance = Math.max(0, Number(params.clearance) || 0);
+        for (let i = 1; i <= count; i++) {
+          let pin;
+          let socket;
+          if (horizontal) {
+            const px = -part.w / 2 + (part.w / (count + 1)) * i;
+            const py = plane + 2.5;
+            pin = track.keep(Manifold.cylinder(7, 2.3, 2.1, 16, true));
+            pin = track.keep(pin.rotate(90, 0, 0));
+            pin = track.keep(pin.translate([px, py, 0]));
+            socket = track.keep(Manifold.cylinder(8, 2.3 + clearance, 2.1 + clearance, 16, true));
+            socket = track.keep(socket.rotate(90, 0, 0));
+            socket = track.keep(socket.translate([px, py, 0]));
+          } else {
+            const pz = -part.d / 2 + (part.d / (count + 1)) * i;
+            const px = plane + 3;
+            pin = track.keep(Manifold.cylinder(7, 2.3, 2.1, 16, true));
+            pin = track.keep(pin.rotate(0, 90, 0));
+            pin = track.keep(pin.translate([px, part.h / 2, pz]));
+            socket = track.keep(Manifold.cylinder(8, 2.3 + clearance, 2.1 + clearance, 16, true));
+            socket = track.keep(socket.rotate(0, 90, 0));
+            socket = track.keep(socket.translate([px, part.h / 2, pz]));
+          }
+          const withPin = track.keep(bottomOrLeft.add(pin));
+          const withSocket = track.keep(topOrRight.subtract(socket));
+          if (!withPin.isEmpty()) bottomOrLeft = withPin;
+          if (!withSocket.isEmpty()) topOrRight = withSocket;
+        }
+      }
+      const gap = 12;
+      const left = meshPartFromSolid(bottomOrLeft, part.name + (horizontal ? ' (Bottom)' : ' (Left)'), 0x38bdf8, {
+        x: (part.x || 0) - gap / 2, y: 0, z: part.z, rx: part.rx, ry: part.ry, rz: part.rz, dropToBed: true,
+      });
+      const right = meshPartFromSolid(topOrRight, part.name + (horizontal ? ' (Top)' : ' (Right)'), 0xf97316, {
+        x: (part.x || 0) + gap / 2, y: 0, z: part.z, rx: part.rx, ry: part.ry, rz: part.rz, dropToBed: true,
+      });
+      if (!left || !right) return null;
+      return [left, right];
+    } catch (err) {
+      root.SnapPartMeshError = err && err.message ? String(err.message) : 'split-failed';
+      return null;
+    } finally {
+      track.free();
+    }
+  }
+
+  function mergeParts(parts) {
+    const wasm = wasmApi();
+    if (!wasm || !parts || parts.length < 2) return null;
+    const Manifold = wasm.Manifold;
+    const track = bucket();
+    try {
+      let acc = null;
+      parts.forEach((part) => {
+        const local = buildLocal(part);
+        if (!local) return;
+        const positions = new Float32Array(local.positions.length);
+        for (let i = 0; i < local.positions.length; i += 3) {
+          const world = localToWorld(part, local.positions[i], local.positions[i + 1], local.positions[i + 2]);
+          positions[i] = world[0];
+          positions[i + 1] = world[1];
+          positions[i + 2] = world[2];
+        }
+        const mesh = new wasm.Mesh({
+          numProp: 3,
+          vertProperties: positions,
+          triVerts: local.indices instanceof Uint32Array ? local.indices : new Uint32Array(local.indices),
+        });
+        const solid = track.keep(Manifold.ofMesh(mesh));
+        acc = acc ? track.keep(acc.add(solid)) : solid;
+      });
+      if (!acc || acc.isEmpty()) return null;
+      return meshPartFromSolid(acc, 'Merged Solid', 0x60a5fa, { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, dropToBed: false });
+    } catch (err) {
+      root.SnapPartMeshError = err && err.message ? String(err.message) : 'merge-failed';
+      return null;
+    } finally {
+      track.free();
+    }
+  }
+
+  function placeDrag(moving, nx, nz, parts, opts) {
+    const magnet = !opts || opts.magnetSnap !== false;
+    const mode = (opts && opts.stackMode) || 'top';
+    let x = nx;
+    let z = nz;
+    let y = moving.y || 0;
+    let hud = null;
+    const lifts = [];
+    if (magnet) {
+      if (Math.abs(x) < 6.5) {
+        x = 0;
+        hud = 'Centerline X: 0.0 mm';
+      }
+      if (Math.abs(z) < 6.5) {
+        z = 0;
+        hud = 'Centerline Z: 0.0 mm';
+      }
+    }
+    let stacked = null;
+    let best = Infinity;
+    (parts || []).forEach((other) => {
+      if (!other || other.id === moving.id) return;
+      const overlapX = Math.abs(x - other.x) < (other.w / 2 + moving.w / 2 - 2);
+      const overlapZ = Math.abs(z - other.z) < (other.d / 2 + moving.d / 2 - 2);
+      if (!overlapX || !overlapZ) return;
+      const dist = (x - other.x) * (x - other.x) + (z - other.z) * (z - other.z);
+      if (dist < best) {
+        best = dist;
+        stacked = other;
+      }
+    });
+    if (stacked && mode !== 'bed') {
+      if (magnet && Math.abs(x - stacked.x) < 7) x = stacked.x;
+      if (magnet && Math.abs(z - stacked.z) < 7) z = stacked.z;
+      if (mode === 'top') {
+        y = (stacked.y || 0) + stacked.h;
+        hud = 'Stacked on top of ' + stacked.name + ' (Y = ' + y.toFixed(1) + ' mm)';
+      } else if (mode === 'below') {
+        const otherY = stacked.y || 0;
+        if (otherY >= moving.h) {
+          y = otherY - moving.h;
+          hud = 'Placed underneath ' + stacked.name + ' (Y = ' + y.toFixed(1) + ' mm)';
+        } else {
+          y = 0;
+          lifts.push({ id: stacked.id, y: otherY + (moving.h - otherY) });
+          hud = 'Placed below ' + stacked.name + ' (lifted ' + stacked.name + ' onto top)';
+        }
+      }
+    } else {
+      y = 0;
+    }
+    return { x, y, z, hud, lifts };
+  }
+
+  function toBuffer(data) {
+    if (data instanceof ArrayBuffer) return data;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  }
+
+  function disposeGroup(group) {
+    if (!group || !group.traverse) return;
+    group.traverse((node) => {
+      if (node.geometry && node.geometry.dispose) node.geometry.dispose();
+      const material = node.material;
+      if (Array.isArray(material)) material.forEach((item) => item && item.dispose && item.dispose());
+      else if (material && material.dispose) material.dispose();
+    });
+  }
+
+  function readUnitScale(buffer) {
+    const fflate = root.fflate;
+    if (!fflate) return 1;
+    try {
+      const files = fflate.unzipSync(new Uint8Array(buffer));
+      const names = Object.keys(files);
+      for (let i = 0; i < names.length; i++) {
+        if (!/\.model$/i.test(names[i])) continue;
+        const text = fflate.strFromU8(files[names[i]]);
+        const match = text.match(/<model\b[^>]*\bunit="([^"]+)"/i);
+        if (match && UNIT_TO_MM[match[1]] != null) return UNIT_TO_MM[match[1]];
+      }
+    } catch (err) { /* loader will report the failure */ }
+    return 1;
+  }
+
+  function zUpToYUp(x, y, z) {
+    return [x, z, -y];
+  }
+
+  function harvest(rootObject, axis, scale) {
+    const meshes = [];
+    function walk(node) {
+      if (node.isMesh && node.geometry) meshes.push(node);
+      (node.children || []).forEach(walk);
+    }
+    walk(rootObject);
+    const positions = [];
+    const indices = [];
+    let color = null;
+    meshes.forEach((mesh) => {
+      const source = mesh.geometry.clone();
+      mesh.updateWorldMatrix(true, false);
+      source.applyMatrix4(mesh.matrixWorld);
+      const attr = source.getAttribute('position');
+      if (!attr) {
+        source.dispose();
+        return;
+      }
+      const base = positions.length / 3;
+      for (let i = 0; i < attr.count; i++) {
+        let x = attr.getX(i) * scale;
+        let y = attr.getY(i) * scale;
+        let z = attr.getZ(i) * scale;
+        if (axis === 'zup') {
+          const converted = zUpToYUp(x, y, z);
+          x = converted[0];
+          y = converted[1];
+          z = converted[2];
+        }
+        positions.push(x, y, z);
+      }
+      if (source.index) {
+        const index = source.index.array;
+        for (let i = 0; i < index.length; i++) indices.push(index[i] + base);
+      } else {
+        for (let i = 0; i < attr.count; i++) indices.push(base + i);
+      }
+      if (color == null && mesh.material && mesh.material.color && mesh.material.color.getHex) {
+        color = mesh.material.color.getHex();
+      }
+      source.dispose();
+    });
+    return { positions, indices, color };
+  }
+
+  function placeOnBed(objects, bed) {
+    let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    objects.forEach((object) => {
+      const pos = object.positions;
+      for (let i = 0; i < pos.length; i += 3) {
+        minX = Math.min(minX, pos[i]); maxX = Math.max(maxX, pos[i]);
+        minY = Math.min(minY, pos[i + 1]); maxY = Math.max(maxY, pos[i + 1]);
+        minZ = Math.min(minZ, pos[i + 2]); maxZ = Math.max(maxZ, pos[i + 2]);
+      }
+    });
+    if (!Number.isFinite(minX)) return { parts: [], scaled: false };
+    const sizeX = maxX - minX;
+    const sizeY = maxY - minY;
+    const sizeZ = maxZ - minZ;
+    const limit = Math.min(bed.w || 220, bed.d || 220) * 0.92;
+    const maxDim = Math.max(sizeX, sizeY, sizeZ);
+    const fit = maxDim > limit && maxDim > 0 ? limit / maxDim : 1;
+    const cx = (minX + maxX) / 2;
+    const cz = (minZ + maxZ) / 2;
+    objects.forEach((object) => {
+      const pos = object.positions;
+      for (let i = 0; i < pos.length; i += 3) {
+        pos[i] = (pos[i] - cx) * fit;
+        pos[i + 1] = (pos[i + 1] - minY) * fit;
+        pos[i + 2] = (pos[i + 2] - cz) * fit;
+      }
+    });
+    const palette = [0x38bdf8, 0x818cf8, 0x34d399, 0xf472b6, 0xfbbf24, 0xf97316];
+    const parts = objects.map((object, index) => {
+      let pMinX = Infinity, pMinY = Infinity, pMinZ = Infinity, pMaxX = -Infinity, pMaxY = -Infinity, pMaxZ = -Infinity;
+      for (let i = 0; i < object.positions.length; i += 3) {
+        pMinX = Math.min(pMinX, object.positions[i]); pMaxX = Math.max(pMaxX, object.positions[i]);
+        pMinY = Math.min(pMinY, object.positions[i + 1]); pMaxY = Math.max(pMaxY, object.positions[i + 1]);
+        pMinZ = Math.min(pMinZ, object.positions[i + 2]); pMaxZ = Math.max(pMaxZ, object.positions[i + 2]);
+      }
+      const w = Math.max(0.2, pMaxX - pMinX);
+      const h = Math.max(0.2, pMaxY - pMinY);
+      const d = Math.max(0.2, pMaxZ - pMinZ);
+      const pcx = (pMinX + pMaxX) / 2;
+      const pcz = (pMinZ + pMaxZ) / 2;
+      const local = [];
+      for (let i = 0; i < object.positions.length; i += 3) {
+        local.push(object.positions[i] - pcx, object.positions[i + 1] - pMinY, object.positions[i + 2] - pcz);
+      }
+      return {
+        name: object.name,
+        shape: 'mesh',
+        w, h, d,
+        x: pcx,
+        y: pMinY,
+        z: pcz,
+        rx: 0, ry: 0, rz: 0,
+        color: object.color == null ? palette[index % palette.length] : object.color,
+        bevel: null,
+        hollow: null,
+        features: [],
+        indents: [],
+        pins: [],
+        base: { w, h, d },
+        mesh: { positions: local, indices: object.indices },
+      };
+    });
+    return { parts, scaled: fit !== 1, scale: fit };
+  }
+
+  function groupToObjects(group, axis, scale, baseName, perChild) {
+    const nodes = perChild ? (group.children || []) : [group];
+    const objects = [];
+    nodes.forEach((node, index) => {
+      const harvested = harvest(node, axis, scale);
+      if (harvested.positions.length < 9) return;
+      objects.push({
+        name: nodes.length > 1 ? baseName + ' ' + (index + 1) : baseName,
+        positions: harvested.positions,
+        indices: harvested.indices,
+        color: harvested.color,
+      });
+    });
+    return objects;
+  }
+
+  function extensionOf(name) {
+    const match = String(name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+    return match ? match[1] : '';
+  }
+
+  function baseNameOf(name) {
+    return String(name || 'Imported').replace(/\.[^.]+$/, '') || 'Imported';
+  }
+
+  function parseFile(filename, data, bed) {
+    const THREE = root.THREE;
+    const ext = extensionOf(filename);
+    if (ext !== 'stl' && ext !== '3mf' && ext !== 'obj') {
+      return { error: "Can't import this file type. Use STL, 3MF, or OBJ." };
+    }
+    if (!THREE) return { error: 'The 3D tools are still loading. Try the import again.' };
+    const bedSize = bed || { w: 220, d: 220, h: 250 };
+    const buffer = toBuffer(data);
+    try {
+      let objects = [];
+      if (ext === 'stl') {
+        const geometry = new THREE.STLLoader().parse(buffer);
+        const mesh = new THREE.Mesh(geometry);
+        objects = groupToObjects(mesh, 'zup', 1, baseNameOf(filename), false);
+        geometry.dispose();
+      } else if (ext === 'obj') {
+        const text = new TextDecoder().decode(new Uint8Array(buffer));
+        const group = new THREE.OBJLoader().parse(text);
+        objects = groupToObjects(group, 'yup', 1, baseNameOf(filename), true);
+        if (!objects.length) objects = groupToObjects(group, 'yup', 1, baseNameOf(filename), false);
+        disposeGroup(group);
+      } else {
+        const scale = readUnitScale(buffer);
+        const group = new THREE.ThreeMFLoader().parse(buffer);
+        objects = groupToObjects(group, 'zup', scale, baseNameOf(filename), true);
+        disposeGroup(group);
+      }
+      if (!objects.length) return { error: 'That file did not contain a 3D mesh.' };
+      const placed = placeOnBed(objects, bedSize);
+      let triangles = 0;
+      placed.parts.forEach((part) => { triangles += part.mesh.indices.length / 3; });
+      const scaledNote = placed.scaled ? ' Scaled to fit the build plate.' : '';
+      return {
+        parts: placed.parts,
+        message: 'Imported ' + filename + ' (' + placed.parts.length + ' part' + (placed.parts.length === 1 ? '' : 's') + ', ' + triangles + ' triangles).' + scaledNote,
+      };
+    } catch (err) {
+      return { error: 'Could not read that file. It may be damaged or not a mesh.' };
+    }
+  }
+
+  root.SnapPartMesh = {
+    isReady,
+    buildLocal,
+    exportSTL,
+    export3MF,
+    splitPart,
+    mergeParts,
+    placeDrag,
+    parseFile,
+    worldToLocal,
+    rotateXYZ,
+    clearCache() { cache.clear(); },
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : window);

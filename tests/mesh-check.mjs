@@ -1,0 +1,205 @@
+import fs from 'fs';
+import vm from 'vm';
+import Module from 'manifold-3d';
+
+const wasmBinary = fs.readFileSync('node_modules/manifold-3d/manifold.wasm');
+const wasm = await Module({ wasmBinary });
+wasm.setup();
+globalThis.SnapPartWasm = wasm;
+vm.runInThisContext(
+  'var module = { exports: {} }; var exports = module.exports;\n' +
+  fs.readFileSync('public/vendor/fflate.min.js', 'utf8') +
+  '\nglobalThis.fflate = module.exports;'
+);
+vm.runInThisContext(fs.readFileSync('public/vendor/snappart-mesh.js', 'utf8'));
+
+const api = globalThis.SnapPartMesh;
+if (!api.isReady()) throw new Error('mesh tools did not start');
+
+function part(overrides) {
+  return Object.assign({
+    shape: 'box', w: 40, h: 20, d: 30, x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0,
+    features: [], indents: [], pins: [], bevel: null, hollow: null,
+  }, overrides);
+}
+
+function stats(local) {
+  let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  const p = local.positions;
+  const idx = local.indices;
+  let volume = 0;
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+    const ax = p[a], ay = p[a + 1], az = p[a + 2];
+    const bx = p[b], by = p[b + 1], bz = p[b + 2];
+    const cx = p[c], cy = p[c + 1], cz = p[c + 2];
+    volume += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+  }
+  for (let i = 0; i < p.length; i += 3) {
+    minX = Math.min(minX, p[i]); maxX = Math.max(maxX, p[i]);
+    minY = Math.min(minY, p[i + 1]); maxY = Math.max(maxY, p[i + 1]);
+    minZ = Math.min(minZ, p[i + 2]); maxZ = Math.max(maxZ, p[i + 2]);
+  }
+  return {
+    tris: idx.length / 3,
+    volume: volume / 6,
+    size: [maxX - minX, maxY - minY, maxZ - minZ],
+  };
+}
+
+function inside(local, point) {
+  const p = local.positions;
+  const idx = local.indices;
+  const origin = point;
+  const dir = [1, 0.013, 0.017];
+  let hits = 0;
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = [p[idx[i] * 3], p[idx[i] * 3 + 1], p[idx[i] * 3 + 2]];
+    const b = [p[idx[i + 1] * 3], p[idx[i + 1] * 3 + 1], p[idx[i + 1] * 3 + 2]];
+    const c = [p[idx[i + 2] * 3], p[idx[i + 2] * 3 + 1], p[idx[i + 2] * 3 + 2]];
+    const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const px = dir[1] * e2[2] - dir[2] * e2[1];
+    const py = dir[2] * e2[0] - dir[0] * e2[2];
+    const pz = dir[0] * e2[1] - dir[1] * e2[0];
+    const det = e1[0] * px + e1[1] * py + e1[2] * pz;
+    if (Math.abs(det) < 1e-9) continue;
+    const inv = 1 / det;
+    const sx = origin[0] - a[0], sy = origin[1] - a[1], sz = origin[2] - a[2];
+    const u = inv * (sx * px + sy * py + sz * pz);
+    if (u < 0 || u > 1) continue;
+    const qx = sy * e1[2] - sz * e1[1];
+    const qy = sz * e1[0] - sx * e1[2];
+    const qz = sx * e1[1] - sy * e1[0];
+    const v = inv * (dir[0] * qx + dir[1] * qy + dir[2] * qz);
+    if (v < 0 || u + v > 1) continue;
+    const t = inv * (e2[0] * qx + e2[1] * qy + e2[2] * qz);
+    if (t > 1e-6) hits++;
+  }
+  return hits % 2 === 1;
+}
+
+function near(actual, expected, tol, label) {
+  if (Math.abs(actual - expected) > tol) {
+    throw new Error(label + ' expected ' + expected + ' got ' + actual);
+  }
+}
+
+const box = api.buildLocal(part({}));
+const boxStats = stats(box);
+if (boxStats.tris < 12) throw new Error('box has too few triangles');
+if (boxStats.volume < 1000) throw new Error('box volume collapsed ' + boxStats.volume);
+near(boxStats.size[0], 40, 0.2, 'box width');
+near(boxStats.size[1], 20, 0.2, 'box height');
+near(boxStats.size[2], 30, 0.2, 'box depth');
+if (!inside(box, [0, 10, 0])) throw new Error('box center should be solid');
+
+const holed = api.buildLocal(part({ features: [{ type: 'through', diameter: 8, offsetX: 0, offsetZ: 0 }] }));
+const holeStats = stats(holed);
+if (holeStats.tris <= boxStats.tris) throw new Error('hole did not add triangles');
+if (holeStats.volume >= boxStats.volume - 1) throw new Error('hole did not remove volume');
+near(holeStats.size[0], 40, 0.3, 'holed width');
+near(holeStats.size[1], 20, 0.3, 'holed height');
+if (inside(holed, [0, 10, 0])) throw new Error('hole center is still solid');
+if (!inside(holed, [15, 10, 0])) throw new Error('material beside the hole is missing');
+
+const hollow = api.buildLocal(part({ hollow: { mode: 'hollow', wall: 2.4 } }));
+const hollowStats = stats(hollow);
+if (hollowStats.volume >= boxStats.volume * 0.95) throw new Error('hollow did not remove volume');
+if (inside(hollow, [0, 18, 0])) throw new Error('hollow cavity is solid');
+if (!inside(hollow, [0, 1.0, 0])) throw new Error('hollow floor is missing');
+
+const indent = api.buildLocal(part({ indents: [{ shape: 'rect', profile: 'straight', w: 16, d: 12, depth: 4, offsetX: 0, offsetZ: 0 }] }));
+const indentStats = stats(indent);
+if (indentStats.tris <= boxStats.tris) throw new Error('indent did not change the mesh');
+if (indentStats.volume >= boxStats.volume - 1) throw new Error('indent did not remove volume');
+if (inside(indent, [0, 19, 0])) throw new Error('indent pocket is still solid');
+
+const bevel = api.buildLocal(part({ bevel: { style: 'bevel', radius: 2 } }));
+const bevelStats = stats(bevel);
+if (bevelStats.tris <= boxStats.tris) throw new Error('bevel did not change the mesh');
+if (bevelStats.volume >= boxStats.volume - 1) throw new Error('bevel did not remove volume');
+near(bevelStats.size[0], 40, 0.4, 'bevel width');
+near(bevelStats.size[1], 20, 0.4, 'bevel height');
+
+const round = api.buildLocal(part({ bevel: { style: 'round', radius: 2 } }));
+if (stats(round).tris <= boxStats.tris) throw new Error('round edge did not change the mesh');
+
+const cyl = api.buildLocal(part({ shape: 'cylinder', w: 40, d: 40, h: 20 }));
+const cylStats = stats(cyl);
+near(cylStats.size[0], 40, 0.2, 'cylinder diameter');
+near(cylStats.size[1], 20, 0.2, 'cylinder height');
+if (!inside(cyl, [0, 10, 0])) throw new Error('cylinder center missing');
+
+const tube = api.buildLocal(part({ shape: 'tube', w: 40, d: 40, h: 20 }));
+if (inside(tube, [0, 10, 0])) throw new Error('tube bore is solid');
+if (stats(tube).volume >= cylStats.volume) throw new Error('tube is not lighter than a cylinder');
+
+const bracket = api.buildLocal(part({ shape: 'bracket', w: 40, d: 30, h: 20 }));
+const bracketStats = stats(bracket);
+near(bracketStats.size[0], 40, 0.4, 'bracket width');
+near(bracketStats.size[1], 20, 0.4, 'bracket height');
+near(bracketStats.size[2], 30, 0.4, 'bracket depth');
+if (bracketStats.volume <= 0) throw new Error('bracket volume');
+
+const pieces = api.splitPart(part({ features: [{ type: 'through', diameter: 6, offsetX: -8, offsetZ: 0 }] }), {
+  orientation: 'vertical', offset: 0, joint: 'friction', pinCount: 2, clearance: 0.3,
+});
+if (!pieces || pieces.length !== 2) throw new Error('split did not return two solids');
+if (pieces[0].shape !== 'mesh' || pieces[1].shape !== 'mesh') throw new Error('split did not bake meshes');
+
+const merged = api.mergeParts([
+  part({ x: -15, w: 20, h: 10, d: 20 }),
+  part({ x: 15, w: 20, h: 10, d: 20 }),
+]);
+if (!merged || merged.shape !== 'mesh') throw new Error('merge failed');
+
+const snap = api.placeDrag({ id: 'a', w: 20, d: 20, h: 10, y: 0 }, 3, 12, [], { magnetSnap: true, stackMode: 'top' });
+if (snap.x !== 0) throw new Error('centerline snap failed');
+const stacked = api.placeDrag(
+  { id: 'a', name: 'A', w: 20, d: 20, h: 10, y: 0 },
+  1, 1,
+  [{ id: 'b', name: 'B', x: 0, y: 0, z: 0, w: 30, d: 30, h: 8 }],
+  { magnetSnap: true, stackMode: 'top' }
+);
+if (Math.abs(stacked.y - 8) > 0.01) throw new Error('stack snap failed ' + stacked.y);
+
+const stl = api.exportSTL([part({})]);
+if (!stl || stl.length < 84) throw new Error('stl export empty');
+const view = new DataView(stl.buffer, stl.byteOffset, stl.byteLength);
+const count = view.getUint32(80, true);
+if (count !== boxStats.tris) throw new Error('stl triangle count ' + count + ' vs ' + boxStats.tris);
+let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+for (let i = 0; i < count; i++) {
+  const base = 84 + i * 50 + 12;
+  for (let v = 0; v < 3; v++) {
+    const x = view.getFloat32(base + v * 12, true);
+    const y = view.getFloat32(base + v * 12 + 4, true);
+    const z = view.getFloat32(base + v * 12 + 8, true);
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+  }
+}
+near(maxX - minX, 40, 0.3, 'stl x');
+near(maxY - minY, 30, 0.3, 'stl y depth');
+near(maxZ - minZ, 20, 0.3, 'stl z height');
+
+const mf = api.export3MF([part({})]);
+if (!mf || mf[0] !== 0x50 || mf[1] !== 0x4b) throw new Error('3mf is not a zip');
+const unzipped = globalThis.fflate.unzipSync(mf);
+if (!unzipped['[Content_Types].xml'] || !unzipped['_rels/.rels'] || !unzipped['3D/3dmodel.model']) {
+  throw new Error('3mf package is missing required parts: ' + Object.keys(unzipped).join(','));
+}
+const modelXml = globalThis.fflate.strFromU8(unzipped['3D/3dmodel.model']);
+if (!modelXml.includes('xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"')) throw new Error('3mf namespace');
+if (!modelXml.includes('unit="millimeter"')) throw new Error('3mf unit');
+const rels = globalThis.fflate.strFromU8(unzipped['_rels/.rels']);
+if (!rels.includes('http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel')) throw new Error('3mf relationship');
+
+console.log('mesh checks passed', {
+  box: boxStats.tris,
+  hole: holeStats.tris,
+  hollow: hollowStats.tris,
+  bevel: bevelStats.tris,
+});

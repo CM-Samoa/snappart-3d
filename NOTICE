@@ -1,0 +1,13 @@
+SnapPart 3D
+Copyright 2026 CM Polvado
+
+This product includes third-party software. Those components remain under
+their own licenses:
+
+- three.js r128 (MIT) — https://github.com/mrdoob/three.js
+  STLLoader, 3MFLoader, and OBJLoader from the r128 examples
+- React 18.3.1 and ReactDOM 18.3.1 (MIT) — https://react.dev
+- Babel standalone 7.26.4 (MIT) — https://babeljs.io
+- Tailwind CSS browser build (MIT) — https://tailwindcss.com
+- fflate 0.8.2 (MIT) — https://github.com/101arrowz/fflate
+- manifold-3d 2.5.1 (Apache-2.0) — https://github.com/elalish/manifold
