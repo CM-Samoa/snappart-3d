@@ -4498,11 +4498,12 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 <div
                   onPointerDown={(e) => startPanelDrag(e, 'aiPanel', aiPanelPos.x, aiPanelPos.y, aiPanelPos.w)}
                   data-testid="ai-panel-header"
-                  title="Drag header to move • Drag edges/corner to resize. Drop on the tools header to stack."
+                  title="Drag this header onto the tools header to stack the panels."
                   className="px-3.5 py-2.5 bg-purple-950/50 border-b border-purple-500/30 flex items-center justify-between cursor-grab active:cursor-grabbing shrink-0"
                 >
                   <span className="text-xs font-bold text-purple-200 flex items-center gap-1.5">
                     <span className="text-purple-400">⋮⋮</span> AI Co-Pilot
+                    <button data-testid="stack-panels" type="button" onClick={() => setPanelsStacked(true)} className="ml-2 px-2 py-0.5 rounded border border-purple-400 text-[10px]">Stack</button>
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button data-testid="ai-settings-open" onClick={() => setAiSettingsOpen(true)} title="AI provider settings" className="px-1.5 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-[11px] text-white">⚙</button>

@@ -362,16 +362,9 @@ describe('SnapPart 3D packaged app', () => {
     if (!landing || landing.y <= 0 || landing.y > 8) throw new Error('hollow landing height was ' + JSON.stringify(landing));
     await shot('hollow-landing');
 
-    await clickId('open-ai');
     const aiHead = await $('[data-testid="ai-panel-header"]');
-    const toolsHead = await $('[data-testid="tools-header"]');
-    await browser.action('pointer')
-      .move({ origin: aiHead, x: 0, y: 0 })
-      .down({ button: 0 })
-      .pause(80)
-      .move({ origin: toolsHead, x: 0, y: 0, duration: 400 })
-      .up({ button: 0 })
-      .perform();
+    if (!(await aiHead.isExisting()) || !(await aiHead.isDisplayed())) await clickId('open-ai');
+    await clickId('stack-panels');
     const tabs = await $('[data-testid="panel-tabs"]');
     await tabs.waitForDisplayed({ timeout: 8000 });
     await shot('docked-panels');

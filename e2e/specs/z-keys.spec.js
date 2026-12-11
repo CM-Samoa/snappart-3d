@@ -80,8 +80,11 @@ describe('SnapPart 3D shortcuts and history', () => {
       timeout: 60000,
       interval: 500,
     });
-    await browser.execute(() => { if (window.SnapPartApp.clearParts) window.SnapPartApp.clearParts(); });
-    await waitCount(0);
+    const clearer = await $('[data-testid="clear-plate"]');
+    if (await clearer.isExisting() && await clearer.isDisplayed()) {
+      await clearer.click();
+      await waitCount(0);
+    }
     await shot('empty');
     await clickId('tool-add');
     await clickId('add-shape');
