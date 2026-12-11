@@ -195,7 +195,7 @@ describe('SnapPart 3D shortcuts and history', () => {
     await chord(['Control', 'b']);
     const bound = await $('[data-testid="bind-duplicate"]').getText();
     if (bound.indexOf('Ctrl+B') < 0) throw new Error('duplicate was not rebound: ' + bound);
-    await $('[data-testid="shortcut-settings"] button=✕').click();
+    await clickId('close-shortcuts');
     await browser.execute(() => location.reload());
     await browser.waitUntil(async () => browser.execute(() => !!(window.SnapPartApp && window.SnapPartApp.ready && window.SnapPartApp.ready())), {
       timeout: 60000,
@@ -213,7 +213,7 @@ describe('SnapPart 3D shortcuts and history', () => {
     const persisted = await $('[data-testid="bind-duplicate"]').getText();
     if (persisted.indexOf('Ctrl+B') < 0) throw new Error('the binding did not survive restart: ' + persisted);
     await shot('rebound-after-restart');
-    await $('[data-testid="shortcut-settings"] button=✕').click();
+    await clickId('close-shortcuts');
     await chord(['?']);
     const sheet = await $('[data-testid="cheat-sheet"]');
     await sheet.waitForDisplayed({ timeout: 5000 });

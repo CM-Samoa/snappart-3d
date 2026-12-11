@@ -4721,7 +4721,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               <div className="bg-slate-900 border border-slate-700 rounded-2xl p-5 max-w-2xl w-full max-h-[80vh] overflow-y-auto">
                 <div className="flex items-center justify-between mb-1">
                   <h2 className="text-lg font-semibold text-white">Settings</h2>
-                  <button onClick={() => { setShortcutsOpen(false); setCaptureId(null); setShortcutConflict(null); }} className="text-slate-400 hover:text-white">✕</button>
+                  <button data-testid="close-shortcuts" type="button" onClick={() => { setShortcutsOpen(false); setCaptureId(null); setShortcutConflict(null); }} className="w-8 h-8 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white text-sm">✕</button>
                 </div>
                 <p className="text-xs text-slate-400 mb-3">Keyboard shortcuts. Click an action, then press the new key combination. Shortcuts stay on this computer and do not run while typing in a field.</p>
                 {shortcutConflict && (
