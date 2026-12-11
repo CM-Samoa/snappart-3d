@@ -73,6 +73,15 @@ async function testConfig() {
   }
 }
 
+function testDialogPath(kind) {
+  const hook = globalThis.__snappartTestDialog;
+  if (!hook || hook.enabled !== true) return '';
+  if (kind === 'import') return hook.importPath || '';
+  if (kind === 'stl') return hook.exportStl || '';
+  if (kind === '3mf') return hook.export3mf || '';
+  return '';
+}
+
 async function saveBytes(defaultName, bytes, filters) {
   if (!isTauri()) return null;
   const picked = await save({
@@ -80,19 +89,22 @@ async function saveBytes(defaultName, bytes, filters) {
     defaultPath: defaultName,
     filters: filters || [],
   });
-  if (!picked) return null;
+  const lower = String(defaultName || '').toLowerCase();
+  const fallback = lower.endsWith('.3mf') ? testDialogPath('3mf') : lower.endsWith('.stl') ? testDialogPath('stl') : '';
+  const chosen = picked || fallback;
+  if (!chosen) return null;
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   try {
-    await invoke('write_export', { path: picked, bytes: Array.from(data) });
+    await invoke('write_export', { path: chosen, bytes: Array.from(data) });
   } catch (err) {
     try {
-      await writeFile(picked, data);
+      await writeFile(chosen, data);
     } catch (writeErr) {
       const message = (err && err.message) || (writeErr && writeErr.message) || 'Could not write the file.';
       throw new Error(String(message));
     }
   }
-  return picked;
+  return chosen;
 }
 
 async function openFile() {
@@ -102,9 +114,10 @@ async function openFile() {
     multiple: false,
     filters: [{ name: '3D model', extensions: ['stl', '3mf', 'obj'] }],
   });
-  if (!path || Array.isArray(path)) return null;
-  const bytes = await readFile(path);
-  return { name: fileName(path), bytes };
+  const chosen = (path && !Array.isArray(path)) ? path : testDialogPath('import');
+  if (!chosen) return null;
+  const bytes = await readFile(chosen);
+  return { name: fileName(chosen), bytes };
 }
 
 async function keySet(account, secret) {

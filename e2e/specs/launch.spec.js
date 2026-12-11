@@ -78,11 +78,11 @@ describe('SnapPart 3D packaged app', () => {
       return browser.execute(() => window.SnapPartApp.getParts().map((part) => part.id));
     }
 
-    function armDialog(kind, filePath) {
+    function armDialog(kind, shotPath) {
       return spawn('powershell.exe', [
         '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File',
-        path.join(root, 'e2e', 'fill-dialog.ps1'),
-        '-Kind', kind, '-FilePath', filePath,
+        path.join(root, 'e2e', 'shot-dialog.ps1'),
+        '-Kind', kind, '-Shot', shotPath,
       ], { stdio: 'inherit' });
     }
 
@@ -208,10 +208,22 @@ describe('SnapPart 3D packaged app', () => {
     }
     await shot('after-combine');
 
+    const stlPath = path.join(outDir, 'plate.stl');
+    const mfPath = path.join(outDir, 'plate.3mf');
+    const importPath = path.join(fixtureDir, 'cylinder-binary.stl');
+    await browser.execute((chosenImport, chosenStl, chosen3mf) => {
+      window.__snappartTestDialog = {
+        enabled: true,
+        importPath: chosenImport,
+        exportStl: chosenStl,
+        export3mf: chosen3mf,
+      };
+    }, importPath, stlPath, mfPath);
     await clickId('tool-add');
-    const dialog = armDialog('Open', path.join(fixtureDir, 'cylinder-binary.stl'));
+    const dialog = armDialog('Open', path.join(shotDir, 'dialog-import.png'));
     await clickId('import-file');
     await waitExit(dialog);
+    if (!fs.existsSync(path.join(shotDir, 'dialog-import.png'))) throw new Error('import dialog screenshot was not saved');
     try {
       await waitCount(6);
     } catch (err) {
@@ -259,9 +271,7 @@ describe('SnapPart 3D packaged app', () => {
     await shot('after-drag');
 
     const count = await partCount();
-    const stlPath = path.join(outDir, 'plate.stl');
-    const mfPath = path.join(outDir, 'plate.3mf');
-    const saveStl = armDialog('Save', stlPath);
+    const saveStl = armDialog('Save', path.join(shotDir, 'dialog-export-stl.png'));
     await clickId('open-export');
     await clickId('export-stl');
     await waitExit(saveStl);
@@ -270,7 +280,7 @@ describe('SnapPart 3D packaged app', () => {
       timeoutMsg: 'STL was not written',
     });
     await shot('after-stl-export');
-    const save3mf = armDialog('Save', mfPath);
+    const save3mf = armDialog('Save', path.join(shotDir, 'dialog-export-3mf.png'));
     await clickId('export-3mf');
     await waitExit(save3mf);
     await browser.waitUntil(() => fs.existsSync(mfPath) && fs.statSync(mfPath).size > 200, {
