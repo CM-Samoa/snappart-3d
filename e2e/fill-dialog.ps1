@@ -104,28 +104,22 @@ $value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pat
 $value.SetValue($FilePath)
 Start-Sleep -Milliseconds 300
 $written = $value.Current.Value
-$ok = $dialog.FindFirst(
-  [System.Windows.Automation.TreeScope]::Descendants,
-  (New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
-    '1'))
-)
-if (-not $ok) {
-  foreach ($typeName in @('Button', 'SplitButton')) {
-    $buttons = $dialog.FindAll(
-      [System.Windows.Automation.TreeScope]::Descendants,
-      (New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::$typeName))
-    )
-    foreach ($item in $buttons) {
-      $label = ($item.Current.Name -replace '&', '')
-      if ($label -eq $buttonName) { $ok = $item; break }
-    }
-    if ($ok) { break }
+$ok = $null
+$labels = @()
+foreach ($typeName in @('Button', 'SplitButton')) {
+  $buttons = $dialog.FindAll(
+    [System.Windows.Automation.TreeScope]::Descendants,
+    (New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::$typeName))
+  )
+  foreach ($item in $buttons) {
+    $label = ($item.Current.Name -replace '&', '').Trim()
+    if ($label) { $labels += $label }
+    if (-not $ok -and $label -eq $buttonName) { $ok = $item }
   }
 }
-if (-not $ok) { throw "The $buttonName button was not found. File name box reads '$written'." }
+if (-not $ok) { throw "The $buttonName button was not found. File name box reads '$written'. Buttons: $($labels -join ', ')" }
 $clicked = $false
 try {
   $invoke = $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
@@ -144,4 +138,4 @@ if (-not $clicked) {
   if ($hwnd -eq [IntPtr]::Zero) { throw "Could not press $buttonName. File name box reads '$written'." }
   [SnapDialogWin]::ClickHwnd($hwnd)
 }
-Write-Output "dialog-$Kind $FilePath box=$written"
+Write-Output ("dialog-$Kind $FilePath box=$written button=" + $ok.Current.Name)
