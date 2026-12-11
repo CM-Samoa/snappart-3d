@@ -110,3 +110,111 @@ test('stacked AI Help has real tabs, a close button and does not take half the d
   await page.getByTestId('ai-docked-close').click();
   await expect(page.getByTestId('ai-docked')).toHaveCount(0);
 });
+
+// ---- Round 3: sizing, all-edge resize, snap and undock ---------------------------------------
+
+const rectOf = (page, id) => page.evaluate((testId) => {
+  const node = document.querySelector('[data-testid="' + testId + '"]');
+  return node ? node.getBoundingClientRect().toJSON() : null;
+}, id);
+
+test('a floating tool panel stays above the history bar and scrolls inside when it is too tall', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 620 });
+  await ready(page);
+  await page.getByTestId('shape-box').click();
+  await page.getByTestId('add-shape').click();
+  await page.getByTestId('tool-hole').click();
+  await page.getByTestId('undock-button').click();
+  const dock = await rectOf(page, 'dock');
+  const bar = await rectOf(page, 'timeline');
+  expect(dock.bottom).toBeLessThanOrEqual(bar.top);
+  const scroll = await page.getByTestId('dock-body').evaluate((el) => ({ sh: el.scrollHeight, ch: el.clientHeight }));
+  expect(scroll.sh).toBeGreaterThan(scroll.ch);
+  // The last control can be reached by scrolling inside the panel.
+  const apply = page.getByRole('button', { name: 'Apply Hole / Mount' });
+  await apply.scrollIntoViewIfNeeded();
+  const applyBox = await apply.boundingBox();
+  expect(applyBox.y + applyBox.height).toBeLessThanOrEqual(bar.top + 1);
+  // Moving it down does not push it past the bar either.
+  const header = await box(page, 'tools-header');
+  await page.mouse.move(header.x + 40, header.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(header.x + 40, 560, { steps: 6 });
+  await page.mouse.up();
+  const moved = await rectOf(page, 'dock');
+  expect(moved.bottom).toBeLessThanOrEqual(bar.top + 1);
+});
+
+test('a small tool panel is only as tall as its contents when it floats', async ({ page }) => {
+  await ready(page);
+  await page.getByTestId('tool-mirror').click();
+  const docked = await rectOf(page, 'dock');
+  await page.getByTestId('undock-button').click();
+  const floated = await rectOf(page, 'dock');
+  expect(floated.height).toBeLessThan(docked.height - 60);
+});
+
+test('a floating panel resizes from every edge and corner', async ({ page }) => {
+  await ready(page);
+  await page.getByTestId('undock-button').click();
+  const grab = async (dir, dx, dy) => {
+    const before = await rectOf(page, 'dock');
+    const h = await rectOf(page, 'resize-inspector-' + dir);
+    const x = h.left + h.width / 2;
+    const y = h.top + h.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 6 });
+    await page.mouse.up();
+    return { before, after: await rectOf(page, 'dock') };
+  };
+  let r = await grab('e', -40, 0);
+  expect(r.after.width).toBeCloseTo(r.before.width - 40, -1);
+  expect(r.after.left).toBeCloseTo(r.before.left, 0);
+  r = await grab('w', 40, 0);
+  expect(r.after.right).toBeCloseTo(r.before.right, 0);
+  expect(r.after.width).toBeCloseTo(r.before.width - 40, -1);
+  r = await grab('s', 0, -60);
+  expect(r.after.top).toBeCloseTo(r.before.top, 0);
+  expect(r.after.height).toBeCloseTo(r.before.height - 60, -1);
+  r = await grab('n', 0, 30);
+  expect(r.after.bottom).toBeCloseTo(r.before.bottom, 0);
+  expect(r.after.height).toBeCloseTo(r.before.height - 30, -1);
+  r = await grab('nw', -30, -0);
+  expect(r.after.right).toBeCloseTo(r.before.right, 0);
+  expect(r.after.width).toBeGreaterThan(r.before.width + 20);
+  r = await grab('se', -20, 0);
+  expect(r.after.left).toBeCloseTo(r.before.left, 0);
+  expect(r.after.width).toBeLessThan(r.before.width - 10);
+  r = await grab('ne', 0, 0);
+  expect(r.after.left).toBeCloseTo(r.before.left, 0);
+  r = await grab('sw', 0, 0);
+  expect(r.after.right).toBeCloseTo(r.before.right, 0);
+});
+
+test('dragging AI Help over the dock shows a snap hint and snaps it in, and Undock pulls it back out', async ({ page }) => {
+  await ready(page);
+  await page.getByTestId('open-ai').click();
+  const grip = await box(page, 'ai-panel-grip');
+  await page.mouse.move(grip.x + 4, grip.y + 4);
+  await page.mouse.down();
+  const dock = await rectOf(page, 'dock');
+  // Just inside the dock's left margin, not dead centre.
+  await page.mouse.move(dock.left + 30, dock.top + 200, { steps: 10 });
+  await expect(page.getByTestId('dock-hint')).toBeVisible();
+  await page.mouse.up();
+  await expect(page.getByTestId('ai-docked')).toBeVisible();
+  await expect(page.getByTestId('dock-hint')).toHaveCount(0);
+  await page.getByTestId('ai-undock').click();
+  await expect(page.getByTestId('ai-docked')).toHaveCount(0);
+  await expect(page.getByTestId('ai-floating')).toBeVisible();
+});
+
+test('the AI panel also stays above the history bar', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 600 });
+  await ready(page);
+  await page.getByTestId('open-ai').click();
+  const ai = await rectOf(page, 'ai-floating');
+  const bar = await rectOf(page, 'timeline');
+  expect(ai.bottom).toBeLessThanOrEqual(bar.top);
+});
