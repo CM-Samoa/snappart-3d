@@ -4572,7 +4572,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 <div className="w-full max-w-md glass-panel border border-purple-500/40 rounded-2xl p-5 shadow-2xl space-y-3 text-xs">
                   <div className="flex items-center justify-between">
                     <h3 className="text-base font-bold text-white">AI provider</h3>
-                    <button onClick={() => setAiSettingsOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
+                    <button data-testid="close-ai-settings" onClick={() => setAiSettingsOpen(false)} className="w-8 h-8 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white text-sm">✕</button>
                   </div>
                   <label className="block text-slate-400">Provider
                     <select data-testid="ai-provider" value={preset.id} onChange={(e) => { setAiSettings(prev => ({ ...prev, providerId: e.target.value })); setOllamaStatus('offline'); setAiSettingsMsg(''); }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white">

@@ -311,6 +311,7 @@ describe('SnapPart 3D packaged app', () => {
     const model = await $('input[data-testid="ai-model"]').getValue();
     if (model !== 'gemma4:12b') throw new Error('model field is ' + model);
     await shot('settings-models');
+    await clickId('close-ai-settings');
 
     await clickId('tool-rotate');
     await clickId('rotate-z-90');
