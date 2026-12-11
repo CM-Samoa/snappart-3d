@@ -23,6 +23,13 @@ public class SnapDialogWin {
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, string lParam);
   [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);
+  public static void ClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    mouse_event(0x0002, 0, 0, 0, System.UIntPtr.Zero);
+    mouse_event(0x0004, 0, 0, 0, System.UIntPtr.Zero);
+  }
   public static void SetText(IntPtr hWnd, string text) { SendMessage(hWnd, 0x000C, IntPtr.Zero, text); }
   public static IntPtr FindId(IntPtr parent, int id) {
     IntPtr found = IntPtr.Zero;
@@ -126,12 +133,31 @@ foreach ($edit in $edits) {
 if (-not $target -and $edits.Count -gt 0) { $target = $edits.Item($edits.Count - 1) }
 if (-not $target) { throw "The file name box was not found in '$([SnapDialogWin]::TextOf($dialogHandle))'." }
 
-$editHwnd = [IntPtr]$target.Current.NativeWindowHandle
-if ($editHwnd -eq [IntPtr]::Zero) { throw 'The file name box has no window.' }
-[SnapDialogWin]::SetText($editHwnd, $FilePath)
-Start-Sleep -Milliseconds 200
-$ok = [SnapDialogWin]::FindId($dialogHandle, 1)
-if ($ok -eq [IntPtr]::Zero) { throw "The $buttonName control id was not found after setting '$FilePath'." }
-[SnapDialogWin]::ClickHwnd($ok)
-Write-Output "dialog-$Kind $FilePath id=1"
+$value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+$value.SetValue($FilePath)
+Start-Sleep -Milliseconds 300
+$best = $null
+$bestY = -1
+[SnapDialogWin]::Refresh()
+for ($n = 0; $n -lt [SnapDialogWin]::Handles.Count; $n++) {
+  $window = [System.Windows.Automation.AutomationElement]::FromHandle([SnapDialogWin]::Handles[$n])
+  foreach ($typeName in @('Button', 'SplitButton')) {
+    $buttons = $window.FindAll(
+      [System.Windows.Automation.TreeScope]::Descendants,
+      (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::$typeName))
+    )
+    foreach ($item in $buttons) {
+      $label = ($item.Current.Name -replace '&', '').Trim()
+      if ($label -ne $buttonName) { continue }
+      $y = [int]$item.Current.BoundingRectangle.Y
+      if ($y -gt $bestY) { $bestY = $y; $best = $item }
+    }
+  }
+}
+if (-not $best) { throw "The $buttonName button was not found on screen." }
+$rect = $best.Current.BoundingRectangle
+[SnapDialogWin]::ClickAt([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+Write-Output "dialog-$Kind $FilePath y=$bestY"
 exit 0
