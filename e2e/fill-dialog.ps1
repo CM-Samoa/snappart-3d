@@ -18,6 +18,11 @@ public class SnapDialogWin {
   [DllImport("user32.dll")] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+  public static IntPtr RootOf(IntPtr hWnd) {
+    var root = GetAncestor(hWnd, 2);
+    return root == IntPtr.Zero ? hWnd : root;
+  }
   public static List<string> Titles = new List<string>();
   public static List<string> Classes = new List<string>();
   public static List<IntPtr> Handles = new List<IntPtr>();
@@ -77,6 +82,7 @@ if ($dialogHandle -eq [IntPtr]::Zero) {
   throw "The $title dialog did not open. Windows: $($seen -join ' | ')"
 }
 
+$dialogHandle = [SnapDialogWin]::RootOf($dialogHandle)
 [SnapDialogWin]::SetForegroundWindow($dialogHandle) | Out-Null
 $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($dialogHandle)
 $edits = $dialog.FindAll(
@@ -97,16 +103,33 @@ $value.SetValue($FilePath)
 Start-Sleep -Milliseconds 200
 
 $button = $null
-$buttons = $dialog.FindAll(
-  [System.Windows.Automation.TreeScope]::Descendants,
-  (New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-    [System.Windows.Automation.ControlType]::Button))
-)
-foreach ($item in $buttons) {
-  if ($item.Current.Name -eq $buttonName) { $button = $item; break }
+$names = @()
+foreach ($typeName in @('Button', 'SplitButton')) {
+  $buttons = $dialog.FindAll(
+    [System.Windows.Automation.TreeScope]::Descendants,
+    (New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::$typeName))
+  )
+  foreach ($item in $buttons) {
+    $label = ($item.Current.Name -replace '&', '')
+    $names += $label
+    if ($label -eq $buttonName) { $button = $item; break }
+  }
+  if ($button) { break }
 }
-if (-not $button) { throw "The $buttonName button was not found. Buttons: $(( $buttons | ForEach-Object { $_.Current.Name }) -join ', ')" }
-$invoke = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-$invoke.Invoke()
+$clicked = $false
+if ($button) {
+  try {
+    $invoke = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $invoke.Invoke()
+    $clicked = $true
+  } catch {
+    $clicked = $false
+  }
+}
+if (-not $clicked) {
+  Add-Type -AssemblyName System.Windows.Forms
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+}
 Write-Output "dialog-$Kind $FilePath"
