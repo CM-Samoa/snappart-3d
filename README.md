@@ -10,8 +10,8 @@ Version 0.1.0 is an unsigned desktop app for Windows and macOS, licensed under A
 
 Installers are on the [Releases](https://github.com/CM-Samoa/snappart-3d/releases) page.
 
-- Windows: `SnapPart 3D_0.1.0_x64-setup.exe` (NSIS) and `SnapPart 3D_0.1.0_x64_en-US.msi`
-- macOS: a universal `SnapPart 3D_0.1.0_universal.dmg`
+- Windows: [SnapPart.3D_0.1.0_x64-setup.exe](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.0/SnapPart.3D_0.1.0_x64-setup.exe) (NSIS) and [SnapPart.3D_0.1.0_x64_en-US.msi](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.0/SnapPart.3D_0.1.0_x64_en-US.msi)
+- macOS: [SnapPart.3D_0.1.0_universal.dmg](https://github.com/CM-Samoa/snappart-3d/releases/download/v0.1.0/SnapPart.3D_0.1.0_universal.dmg)
 
 The build plate starts empty. The grid and the printer bed stay visible.
 
