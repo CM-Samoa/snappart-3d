@@ -121,24 +121,14 @@ jobs:
             test-results/macos-shots
           if-no-files-found: warn
 
-  release:
-    needs: [test, windows-smoke, macos-smoke]
+  release-windows:
+    name: Publish Windows installers
+    needs: [test, windows-smoke]
     if: >-
-      always() &&
       (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') &&
       needs.test.result == 'success' &&
-      needs.windows-smoke.result == 'success' &&
-      (needs.macos-smoke.result == 'success' || needs.macos-smoke.result == 'cancelled') &&
-      (matrix.platform != 'macos-latest' || needs.macos-smoke.result == 'success')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            args: '--target universal-apple-darwin'
-          - platform: windows-latest
-            args: ''
-    runs-on: ${{ matrix.platform }}
+      needs.windows-smoke.result == 'success'
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -146,8 +136,6 @@ jobs:
           node-version: 20
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - run: npm ci
       - name: Publish installers
         uses: tauri-apps/tauri-action@v0
@@ -158,9 +146,8 @@ jobs:
           releaseName: SnapPart 3D ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }}
           releaseBody: |
-            SnapPart 3D 0.1.4. A ResizeObserver browser warning no longer covers the window. AI Help snaps into the tool dock and resizes with the other panels. Imported meshes stay the real shape. Ollama does not ask for an API key. Combine keeps each part where it was. Export writes a file for every mesh the app created, including a hollow open-top box. This release also adds stretch and rotate handles, Z angle snaps, fastener holes, a full cut plane, an indent height slider, drops onto hollow parts, rebindable shortcuts, and a history timeline.
+            SnapPart 3D 0.1.5. A ResizeObserver browser warning no longer covers the window. AI Help snaps into the tool dock and resizes with the other panels. Imported meshes stay the real shape. Ollama does not ask for an API key. Combine keeps each part where it was. Export writes a file for every mesh the app created, including a hollow open-top box. This release also adds stretch and rotate handles, Z angle snaps, fastener holes, a full cut plane, an indent height slider, drops onto hollow parts, rebindable shortcuts, and a history timeline.
 
             Version 0.1.1 imported files as blocks and failed to export a hollow plate. Version 0.1.0 opened a blank window.
 
@@ -172,7 +159,51 @@ jobs:
 
             Windows SmartScreen: if you see More info, choose Run anyway. If the only choice is Don't run, unblock the download and open it again:
 
-            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.4_x64-setup.exe"`
+            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.5_x64-setup.exe"`
+
+            Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
+
+            macOS: right-click the app and choose Open, or run `xattr -dr com.apple.quarantine "/Applications/SnapPart 3D.app"`.
+
+  release-macos:
+    name: Publish macOS installer
+    needs: [release-windows, macos-smoke]
+    if: always() && needs.release-windows.result == 'success' && needs.macos-smoke.result == 'success'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: npm ci
+      - name: Publish installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: SnapPart 3D ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseDraft: false
+          prerelease: false
+          args: --target universal-apple-darwin
+          releaseBody: |
+            SnapPart 3D 0.1.5. A ResizeObserver browser warning no longer covers the window. AI Help snaps into the tool dock and resizes with the other panels. Imported meshes stay the real shape. Ollama does not ask for an API key. Combine keeps each part where it was. Export writes a file for every mesh the app created, including a hollow open-top box. This release also adds stretch and rotate handles, Z angle snaps, fastener holes, a full cut plane, an indent height slider, drops onto hollow parts, rebindable shortcuts, and a history timeline.
+
+            Version 0.1.1 imported files as blocks and failed to export a hollow plate. Version 0.1.0 opened a blank window.
+
+            The build plate starts empty. Import reads binary and ASCII STL, 3MF (including several objects, components, transforms, and units), and OBJ. Export writes millimeter Z-up STL and a 3MF package that includes holes, pockets, shells, and edge breaks in the mesh.
+
+            The AI panel defaults to local Ollama and can also use another Ollama server, OpenAI, Gemini, OpenRouter, Groq, LM Studio, a custom OpenAI-compatible endpoint, or Anthropic. Keys stay on this computer.
+
+            These installers are not code-signed.
+
+            Windows SmartScreen: if you see More info, choose Run anyway. If the only choice is Don't run, unblock the download and open it again:
+
+            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.5_x64-setup.exe"`
 
             Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
 

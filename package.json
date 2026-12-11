@@ -1,7 +1,7 @@
 {
   "name": "snappart-3d",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "SnapPart 3D — beginner-friendly snap-together 3D modeling for 3D printing",
   "type": "module",
   "scripts": {
