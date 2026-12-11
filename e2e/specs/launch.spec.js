@@ -80,7 +80,7 @@ describe('SnapPart 3D packaged app', () => {
 
     function armDialog(kind, filePath) {
       return spawn('powershell.exe', [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+        '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File',
         path.join(root, 'e2e', 'fill-dialog.ps1'),
         '-Kind', kind, '-FilePath', filePath,
       ], { stdio: 'inherit' });

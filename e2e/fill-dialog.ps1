@@ -117,12 +117,12 @@ if (-not $target) { throw "The file name box was not found in '$([SnapDialogWin]
 
 $value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
 $value.SetValue($FilePath)
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 200
 $written = $value.Current.Value
-$nativeOk = [SnapDialogWin]::FindButton($dialogHandle, $buttonName)
-if ($nativeOk -eq [IntPtr]::Zero) {
-  throw "No $buttonName button window. File name box reads '$written'. Classes: $([SnapDialogWin]::MatchClasses -join ', ')"
-}
-[SnapDialogWin]::ClickHwnd($nativeOk)
-Write-Output "dialog-$Kind $FilePath box=$written button=Button"
+$target.SetFocus()
+[SnapDialogWin]::SetForegroundWindow($dialogHandle) | Out-Null
+Start-Sleep -Milliseconds 200
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+Write-Output "dialog-$Kind $FilePath box=$written keyed=enter"
 exit 0
