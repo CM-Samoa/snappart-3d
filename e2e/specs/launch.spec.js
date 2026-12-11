@@ -299,10 +299,15 @@ describe('SnapPart 3D packaged app', () => {
     await clickId('open-export');
     await clickId('export-stl');
     await waitExit(saveStl);
-    await browser.waitUntil(() => fs.existsSync(stlPath) && fs.statSync(stlPath).size > 200, {
-      timeout: 15000,
-      timeoutMsg: 'STL was not written',
-    });
+    try {
+      await browser.waitUntil(() => fs.existsSync(stlPath) && fs.statSync(stlPath).size > 200, { timeout: 15000 });
+    } catch (err) {
+      const info = await browser.execute(() => ({
+        toast: document.documentElement.dataset.lastToast || '',
+        errors: window.__snappartErrors || [],
+      }));
+      throw new Error('STL was not written. toast=' + info.toast + ' errors=' + info.errors.join(' | ') + ' dir=' + JSON.stringify(fs.readdirSync(outDir)));
+    }
     await shot('after-stl-export');
     const save3mf = armDialog('Save', path.join(shotDir, 'dialog-export-3mf.png'));
     await clickId('export-3mf');
