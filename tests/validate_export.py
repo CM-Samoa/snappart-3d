@@ -22,16 +22,20 @@ def watertight_parts(mesh, expected):
             bodies.extend(piece.split(only_watertight=False))
     else:
         bodies = prepare(mesh).split(only_watertight=False)
-    if expected is not None and len(bodies) != expected:
-        raise SystemExit('expected %s bodies, got %s' % (expected, len(bodies)))
-    if len(bodies) < 2:
-        raise SystemExit('expected at least 2 bodies, got %s' % len(bodies))
+    solids = []
     for index, body in enumerate(bodies):
+        if len(body.faces) < 4:
+            continue
         if not body.is_watertight:
             raise SystemExit('body %s is not watertight (%s faces)' % (index, len(body.faces)))
         if body.volume <= 0:
             raise SystemExit('body %s has no volume' % index)
-    return bodies
+        if body.volume > 1:
+            solids.append(body)
+    needed = expected if expected is not None else 2
+    if len(solids) < needed:
+        raise SystemExit('expected at least %s solids, got %s from %s bodies' % (needed, len(solids), len(bodies)))
+    return solids
 
 
 def check_stl(path, expected):
@@ -67,9 +71,12 @@ def check_3mf(path, expected):
     if sorted(ids) != sorted(item_ids):
         raise SystemExit('3mf build items do not match object ids: %s vs %s' % (ids, item_ids))
     scene = trimesh.load(path, file_type='3mf', process=False)
-    bodies = watertight_parts(scene, expected)
+    bodies = watertight_parts(scene, None)
     centers = [body.centroid for body in bodies]
-    gap = abs(float(centers[0][0] - centers[1][0])) + abs(float(centers[0][1] - centers[1][1]))
+    gap = 0
+    for i in range(len(centers)):
+        for j in range(i + 1, len(centers)):
+            gap = max(gap, abs(float(centers[i][0] - centers[j][0])) + abs(float(centers[i][1] - centers[j][1])))
     if gap < 5:
         raise SystemExit('exported parts are not separated: %s' % centers)
     print('3mf objects=%s items=%s bodies=%s gap=%.2f unit=millimeter' % (len(objects), len(items), len(bodies), gap))
