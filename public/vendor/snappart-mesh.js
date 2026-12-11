@@ -67,6 +67,22 @@
     ];
   }
 
+  // Which way a rotate-ring drag should turn the part. The mouse sweep is measured
+  // on screen (y pointing down), so a counter-clockwise drag has a negative sweep.
+  // A positive angle turns the part counter-clockwise when its axis points at the
+  // camera and clockwise when it points away, so the sign depends on the camera.
+  function rotationAxisOf(part, axisKey) {
+    if (axisKey === 'rx') return [1, 0, 0];
+    if (axisKey === 'ry') return rotateXYZ(0, 1, 0, part.rx || 0, 0, 0);
+    return rotateXYZ(0, 0, 1, part.rx || 0, part.ry || 0, 0);
+  }
+
+  function dragRotationDelta(part, axisKey, sweepDeg, toCamera) {
+    const axis = rotationAxisOf(part, axisKey);
+    const facing = axis[0] * toCamera[0] + axis[1] * toCamera[1] + axis[2] * toCamera[2];
+    return -sweepDeg * (facing >= 0 ? 1 : -1);
+  }
+
   function rotateXYZInverse(x, y, z, rxDeg, ryDeg, rzDeg) {
     const rx = (rxDeg || 0) * Math.PI / 180;
     const ry = (ryDeg || 0) * Math.PI / 180;
@@ -1135,10 +1151,16 @@
     let best = Infinity;
     (parts || []).forEach((other) => {
       if (!other || other.id === moving.id) return;
-      const overlapX = Math.abs(x - other.x) < (other.w / 2 + moving.w / 2 - 2);
-      const overlapZ = Math.abs(z - other.z) < (other.d / 2 + moving.d / 2 - 2);
+      // Hysteresis: a part that is already the stack target is kept until the
+      // moving part is clearly off it (6 mm of slack), while a new target needs a
+      // clear overlap (2 mm). Without the gap, a part resting near an edge
+      // flipped between "on top" and "on the plate" on every mouse move.
+      const slack = opts && opts.targetId != null && opts.targetId === other.id ? 4 : -2;
+      const overlapX = Math.abs(x - other.x) < (other.w / 2 + moving.w / 2 + slack);
+      const overlapZ = Math.abs(z - other.z) < (other.d / 2 + moving.d / 2 + slack);
       if (!overlapX || !overlapZ) return;
-      const dist = (x - other.x) * (x - other.x) + (z - other.z) * (z - other.z);
+      let dist = (x - other.x) * (x - other.x) + (z - other.z) * (z - other.z);
+      if (slack > 0) dist -= 1e6;
       if (dist < best) {
         best = dist;
         stacked = other;
@@ -1165,7 +1187,7 @@
     } else {
       y = 0;
     }
-    return { x, y, z, hud, lifts };
+    return { x, y, z, hud, lifts, targetId: stacked && mode !== 'bed' ? stacked.id : null };
   }
 
   function toBuffer(data) {
@@ -1199,6 +1221,205 @@
       }
     } catch (err) { /* loader will report the failure */ }
     return 1;
+  }
+
+  // ---- 3MF reader (core + Production Extension) ----------------------------
+  // Slicers such as Bambu Studio and PrusaSlicer write the root model with
+  // <component p:path="/3D/Objects/x.model" objectid="1"/> entries and keep the
+  // meshes in separate model files. three's loader does not follow those, so this
+  // reader resolves them itself. It works on text only, so it also runs in node.
+  function xmlAttrs(tag) {
+    const attrs = {};
+    const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    let m;
+    while ((m = re.exec(tag))) attrs[m[1].toLowerCase()] = m[2] != null ? m[2] : m[3];
+    return attrs;
+  }
+
+  function attrPath(attrs) {
+    const p = attrs['p:path'] || attrs.path;
+    return p ? String(p).replace(/^\/+/, '') : '';
+  }
+
+  function matrixFrom(text) {
+    if (!text) return null;
+    const n = String(text).trim().split(/\s+/).map(Number);
+    if (n.length !== 12 || n.some((v) => !isFinite(v))) return null;
+    return n;
+  }
+
+  // 3MF transforms are row-vector: p' = p * M, with M's last row the translation.
+  function applyMatrix(m, x, y, z) {
+    return [
+      x * m[0] + y * m[3] + z * m[6] + m[9],
+      x * m[1] + y * m[4] + z * m[7] + m[10],
+      x * m[2] + y * m[5] + z * m[8] + m[11],
+    ];
+  }
+
+  function multiplyMatrix(a, b) {
+    // Result of applying a first, then b.
+    const A = a || [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+    const B = b || [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+    const out = new Array(12);
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        out[r * 3 + c] = A[r * 3] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c];
+      }
+    }
+    for (let c = 0; c < 3; c++) {
+      out[9 + c] = A[9] * B[c] + A[10] * B[3 + c] + A[11] * B[6 + c] + B[9 + c];
+    }
+    return out;
+  }
+
+  function determinant3(m) {
+    return m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+  }
+
+  function parseModelText(text, path, store) {
+    const unitMatch = text.match(/<model\b[^>]*?\bunit\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const unit = unitMatch ? String(unitMatch[1] != null ? unitMatch[1] : unitMatch[2]).trim().toLowerCase() : '';
+    const scale = unit && UNIT_TO_MM[unit] != null ? UNIT_TO_MM[unit] : 1;
+    const objectRe = /<object\b([^>]*?)(?:\/>|>([\s\S]*?)<\/object>)/gi;
+    let match;
+    while ((match = objectRe.exec(text))) {
+      const attrs = xmlAttrs(match[1]);
+      const body = match[2] || '';
+      const entry = { id: attrs.id, type: (attrs.type || 'model').toLowerCase(), scale, positions: null, triangles: null, components: [] };
+      const meshMatch = body.match(/<mesh\b[\s\S]*?<\/mesh>/i);
+      if (meshMatch) {
+        const mesh = meshMatch[0];
+        const vertices = [];
+        const vRe = /<vertex\b([^>]*?)\/?>/gi;
+        let v;
+        while ((v = vRe.exec(mesh))) {
+          const a = xmlAttrs(v[1]);
+          vertices.push(Number(a.x), Number(a.y), Number(a.z));
+        }
+        const tris = [];
+        const tRe = /<triangle\b([^>]*?)\/?>/gi;
+        let t;
+        while ((t = tRe.exec(mesh))) {
+          const a = xmlAttrs(t[1]);
+          tris.push(Number(a.v1), Number(a.v2), Number(a.v3));
+        }
+        entry.positions = vertices;
+        entry.triangles = tris;
+      }
+      const cRe = /<component\b([^>]*?)\/?>/gi;
+      let c;
+      while ((c = cRe.exec(body))) {
+        const a = xmlAttrs(c[1]);
+        entry.components.push({ id: a.objectid, path: attrPath(a), transform: matrixFrom(a.transform) });
+      }
+      store[path + '|' + attrs.id] = entry;
+    }
+  }
+
+  function parse3MF(files, baseName) {
+    const fflate = root.fflate;
+    const textOf = (name) => fflate.strFromU8(files[name]);
+    const names = Object.keys(files);
+    const lookup = {};
+    names.forEach((n) => { lookup[n.replace(/^\/+/, '').toLowerCase()] = n; });
+    const fileFor = (path) => lookup[String(path).replace(/^\/+/, '').toLowerCase()];
+
+    let rootPath = '';
+    const relsName = fileFor('_rels/.rels');
+    if (relsName) {
+      const rels = textOf(relsName);
+      const relRe = /<Relationship\b([^>]*?)\/?>/gi;
+      let r;
+      while ((r = relRe.exec(rels))) {
+        const a = xmlAttrs(r[1]);
+        if (a.type && /3dmodel$/i.test(a.type) && a.target) { rootPath = String(a.target).replace(/^\/+/, ''); break; }
+      }
+    }
+    if (!rootPath || !fileFor(rootPath)) rootPath = '3D/3dmodel.model';
+    if (!fileFor(rootPath)) {
+      const first = names.find((n) => /\.model$/i.test(n));
+      if (!first) return null;
+      rootPath = first.replace(/^\/+/, '');
+    }
+
+    const store = {};
+    const loaded = {};
+    const loadModel = (path) => {
+      const key = String(path).replace(/^\/+/, '');
+      if (loaded[key]) return;
+      loaded[key] = true;
+      const name = fileFor(key);
+      if (!name) return;
+      parseModelText(textOf(name), key, store);
+    };
+    loadModel(rootPath);
+    const rootText = textOf(fileFor(rootPath));
+    // Pull in every model file the root points at, plus any others in the archive.
+    names.forEach((n) => { if (/\.model$/i.test(n)) loadModel(n); });
+
+    const buildMatch = rootText.match(/<build\b[^>]*>([\s\S]*?)<\/build>/i);
+    const items = [];
+    if (buildMatch) {
+      const itemRe = /<item\b([^>]*?)\/?>/gi;
+      let it;
+      while ((it = itemRe.exec(buildMatch[1]))) {
+        const a = xmlAttrs(it[1]);
+        if (a.printable === '0') continue;
+        items.push({ id: a.objectid, path: attrPath(a) || rootPath, transform: matrixFrom(a.transform) });
+      }
+    }
+    if (!items.length) {
+      Object.keys(store).forEach((key) => {
+        if (key.indexOf(rootPath + '|') !== 0) return;
+        const entry = store[key];
+        if (entry.type === 'model' || entry.type === 'solidsupport') items.push({ id: entry.id, path: rootPath, transform: null });
+      });
+    }
+
+    const objects = [];
+    items.forEach((item, index) => {
+      const positions = [];
+      const indices = [];
+      const emit = (entry, matrix, depth) => {
+        const total = multiplyMatrix(matrix, null);
+        if (entry.positions && entry.triangles) {
+          const flip = determinant3(total) < 0;
+          const base = positions.length / 3;
+          const count = entry.positions.length / 3;
+          for (let i = 0; i < count; i++) {
+            const p = applyMatrix(total, entry.positions[i * 3], entry.positions[i * 3 + 1], entry.positions[i * 3 + 2]);
+            // Convert z-up to the editor's y-up, and millimetres.
+            const s = entry.scale;
+            positions.push(p[0] * s, p[2] * s, -p[1] * s);
+          }
+          for (let i = 0; i + 2 < entry.triangles.length; i += 3) {
+            const a = entry.triangles[i];
+            const b = entry.triangles[i + 1];
+            const c = entry.triangles[i + 2];
+            if (!(a >= 0 && b >= 0 && c >= 0 && a < count && b < count && c < count)) continue;
+            if (flip) indices.push(base + a, base + c, base + b);
+            else indices.push(base + a, base + b, base + c);
+          }
+        }
+        if (depth > 16) return;
+        entry.components.forEach((comp) => {
+          const path = comp.path || entry.__path;
+          const child = store[(comp.path || entry.__path) + '|' + comp.id];
+          if (!child) return;
+          child.__path = path;
+          emit(child, multiplyMatrix(comp.transform, total), depth + 1);
+        });
+      };
+      const entry = store[item.path + '|' + item.id];
+      if (!entry || entry.type === 'support') return;
+      entry.__path = item.path;
+      emit(entry, item.transform, 0);
+      if (positions.length >= 9 && indices.length >= 3) {
+        objects.push({ name: items.length > 1 ? baseName + ' ' + (index + 1) : baseName, positions, indices, color: null });
+      }
+    });
+    return objects;
   }
 
   function zUpToYUp(x, y, z) {
@@ -1428,10 +1649,18 @@
         if (!objects.length) objects = groupToObjects(group, 'yup', 1, baseNameOf(filename), false);
         disposeGroup(group);
       } else {
-        const scale = readUnitScale(buffer);
-        const group = new THREE.ThreeMFLoader().parse(buffer);
-        objects = groupToObjects(group, 'zup', scale, baseNameOf(filename), true);
-        disposeGroup(group);
+        let own = null;
+        try {
+          if (root.fflate) own = parse3MF(root.fflate.unzipSync(new Uint8Array(buffer)), baseNameOf(filename));
+        } catch (err) { own = null; }
+        if (own && own.length) {
+          objects = own;
+        } else {
+          const scale = readUnitScale(buffer);
+          const group = new THREE.ThreeMFLoader().parse(buffer);
+          objects = groupToObjects(group, 'zup', scale, baseNameOf(filename), true);
+          disposeGroup(group);
+        }
       }
       if (!objects.length) return { error: 'That file did not contain a 3D mesh.' };
       const placed = placeOnBed(objects, bedSize, existing);
@@ -1457,12 +1686,16 @@
     placeDrag,
     surfaceY,
     parseFile,
+    parse3MF,
     findFreeSpot: freeSpot,
     takeExportWarning,
     displayTriangles,
     worldBounds,
     worldToLocal,
     rotateXYZ,
+    rotationAxisOf,
+    rotateXYZInverse,
+    dragRotationDelta,
     clearCache() { cache.clear(); cacheCounters.hits = 0; cacheCounters.misses = 0; cacheCounters.evictions = 0; },
     cacheStats() { return { size: cache.size, limit: CACHE_LIMIT, hits: cacheCounters.hits, misses: cacheCounters.misses, evictions: cacheCounters.evictions }; },
   };

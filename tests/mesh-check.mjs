@@ -339,6 +339,155 @@ if (!denseLocal) {
   console.log('dense mesh built in ' + weldMs + ' ms');
 }
 
+// Rotate rings: a drag must turn the part the way the mouse goes, for every axis
+// and from either side of the part. Screen sweep is measured with y pointing down.
+{
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const norm = (a) => { const l = Math.hypot(...a); return a.map((v) => v / l); };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const cams = [[0, 0.5, 1], [0, 0.5, -1], [1, 0.4, 0.3], [-1, 0.4, -0.3], [0.2, -0.8, 1], [0.1, 1, 0.1], [0.1, -1, 0.1]];
+  const starts = [{ rx: 0, ry: 0, rz: 0 }, { rx: 40, ry: 25, rz: -30 }, { rx: 90, ry: 0, rz: 10 }];
+  const key2angle = { rx: 'rx', ry: 'ry', rz: 'rz' };
+  let checked = 0;
+  for (const start of starts) for (const axisKey of ['rx', 'ry', 'rz']) for (const cam of cams) {
+    const toCam = norm(cam);
+    const right = norm(cross([0, 1, 0], toCam).every((v) => Math.abs(v) < 1e-6) ? cross([0, 0, 1], toCam) : cross([0, 1, 0], toCam));
+    const up = norm(cross(toCam, right));
+    // Skip an axis that points edge-on to the camera: its sweep is not meaningful.
+    const axis = api.rotationAxisOf(start, axisKey);
+    if (Math.abs(dot(axis, toCam)) < 0.2) continue;
+    // The mouse goes counter-clockwise on screen: negative sweep.
+    for (const sweep of [-12, 12]) {
+      const delta = api.dragRotationDelta(start, axisKey, sweep, toCam);
+      const next = { ...start, [key2angle[axisKey]]: start[axisKey] + delta };
+      // Where a point of the part goes: R_next * R_start^-1 applied to a point that
+      // starts at the same screen height as the axis, away from it.
+      const seed = norm(cross(axis, Math.abs(axis[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+      const back = api.rotateXYZInverse(seed[0], seed[1], seed[2], start.rx, start.ry, start.rz);
+      const moved = api.rotateXYZ(back[0], back[1], back[2], next.rx, next.ry, next.rz);
+      const sx0 = [dot(seed, right), dot(seed, up)];
+      const sx1 = [dot(moved, right), dot(moved, up)];
+      const turn = sx0[0] * sx1[1] - sx0[1] * sx1[0]; // > 0 counter-clockwise on screen
+      // Screen sweep is y-down, so a negative sweep is a counter-clockwise drag.
+      const wantCCW = sweep < 0;
+      if (Math.abs(turn) < 1e-6) continue;
+      if ((turn > 0) !== wantCCW) throw new Error('rotate ring turns against the drag: ' + JSON.stringify({ start, axisKey, cam, sweep }));
+      checked += 1;
+    }
+  }
+  if (checked < 60) throw new Error('too few rotate-direction cases ran: ' + checked);
+}
+
+// Stacking must not flicker: walking a part slowly across the edge of another part
+// changes state at most once in each direction, not on every step.
+{
+  const base = part({ id: 'base', name: 'Base', w: 40, h: 20, d: 40, x: 0, z: 0 });
+  const mover = part({ id: 'mover', name: 'Mover', w: 20, h: 10, d: 20, x: 0, z: 0 });
+  const track = (xs) => {
+    let targetId = null;
+    const states = [];
+    for (const px of xs) {
+      const placed = api.placeDrag(mover, px, 0, [base, mover], { magnetSnap: false, stackMode: 'top', targetId });
+      targetId = placed.targetId;
+      states.push(placed.y > 1 ? 1 : 0);
+    }
+    return states;
+  };
+  const out = [];
+  for (let px = 38; px >= 24; px -= 0.25) out.push(px);
+  for (let px = 24; px <= 38; px += 0.25) out.push(px);
+  for (let i = 0; i < 40; i++) out.push(i % 2 ? 27.9 : 28.1); // jitter around the edge
+  const states = track(out);
+  let changes = 0;
+  for (let i = 1; i < states.length; i++) if (states[i] !== states[i - 1]) changes += 1;
+  if (changes > 3) throw new Error('stack target flickers: ' + changes + ' changes');
+}
+
+// ---- 3MF import: real sample files from the 3MF Consortium (BSD-2), plus a synthetic
+// Bambu-Studio-style layout (root model with p:path components into 3D/Objects/*.model).
+function bounds3(o) {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < o.positions.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      min[k] = Math.min(min[k], o.positions[i + k]);
+      max[k] = Math.max(max[k], o.positions[i + k]);
+    }
+  }
+  return { min, max, size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]] };
+}
+function volumeOf(o) {
+  let v = 0;
+  const p = o.positions;
+  for (let i = 0; i < o.indices.length; i += 3) {
+    const a = o.indices[i] * 3, b = o.indices[i + 1] * 3, c = o.indices[i + 2] * 3;
+    v += (p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1])
+      - p[a + 1] * (p[b] * p[c + 2] - p[b + 2] * p[c])
+      + p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c])) / 6;
+  }
+  return v;
+}
+const fixtureDir = 'tests/fixtures/3mf/';
+function load3mf(name) {
+  return api.parse3MF(globalThis.fflate.unzipSync(new Uint8Array(fs.readFileSync(fixtureDir + name))), name.replace(/\.3mf$/, ''));
+}
+{
+  const box = load3mf('box_prod.3mf');
+  if (box.length !== 1) throw new Error('box_prod should be 1 object, got ' + box.length);
+  const bs = bounds3(box[0]);
+  if (!(bs.size[0] > 1 && volumeOf(box[0]) > 0)) throw new Error('box_prod bad ' + JSON.stringify(bs));
+
+  const cyl = load3mf('multiple_cylinders.3mf');
+  if (cyl.length < 2) throw new Error('multiple_cylinders should give several objects, got ' + cyl.length);
+  cyl.forEach((o) => { if (volumeOf(o) <= 0) throw new Error('cylinder inside out'); });
+  const xs = cyl.map((o) => bounds3(o).min[0]).sort((a, b) => a - b);
+  if (xs[xs.length - 1] - xs[0] < 20) throw new Error('build item transforms were ignored ' + xs);
+
+  const req = load3mf('cube_gears_prod_req.3mf');
+  if (req.length < 10) throw new Error('p:path components not followed, got ' + req.length + ' objects');
+  req.forEach((o) => { if (o.positions.length < 9 || volumeOf(o) <= 0) throw new Error('bad gear ' + o.name); });
+
+  const sphere = load3mf('sphere_prod.3mf');
+  const sb = bounds3(sphere[0]);
+  if (Math.abs(sb.size[0] - sb.size[1]) > 0.5 || Math.abs(sb.size[1] - sb.size[2]) > 0.5) throw new Error('sphere not round ' + sb.size);
+
+  const comps = load3mf('components.3mf');
+  if (!comps.length) throw new Error('components fixture empty');
+
+  // Synthetic (not from a slicer): root model + one object file, two build items, one translated and rotated 90 deg about Z.
+  const cube = '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="10" y="20" z="0"/><vertex x="0" y="20" z="0"/>' +
+    '<vertex x="0" y="0" z="30"/><vertex x="10" y="0" z="30"/><vertex x="10" y="20" z="30"/><vertex x="0" y="20" z="30"/>';
+  const tris = '<triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/><triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/>' +
+    '<triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/><triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/>' +
+    '<triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/><triangle v1="3" v2="0" v3="4"/><triangle v1="3" v2="4" v3="7"/>';
+  const objModel = '<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>' +
+    '<object id="1" type="model"><mesh><vertices>' + cube + '</vertices><triangles>' + tris + '</triangles></mesh></object></resources><build/></model>';
+  const rootModel = '<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"><resources>' +
+    '<object id="2" type="model"><components><component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object></resources>' +
+    '<build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 100 50 0" printable="1"/><item objectid="2" transform="0 1 0 -1 0 0 0 0 1 0 0 0" printable="1"/></build></model>';
+  const rels = '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>';
+  const zipped = globalThis.fflate.zipSync({
+    '[Content_Types].xml': globalThis.fflate.strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'),
+    '_rels/.rels': globalThis.fflate.strToU8(rels),
+    '3D/3dmodel.model': globalThis.fflate.strToU8(rootModel),
+    '3D/Objects/object_1.model': globalThis.fflate.strToU8(objModel),
+  });
+  const parsed = api.parse3MF(globalThis.fflate.unzipSync(zipped), 'syn');
+  if (parsed.length !== 2) throw new Error('synthetic should give 2 objects, got ' + parsed.length);
+  const b0 = bounds3(parsed[0]);
+  // Z-up (x 10, y 20, z 30) becomes y-up (x, z, -y): size 10 x 30 x 20, moved +100 in x and -50 in z.
+  const near = (a, b) => Math.abs(a - b) < 1e-6;
+  if (!near(b0.size[0], 10) || !near(b0.size[1], 30) || !near(b0.size[2], 20)) throw new Error('synthetic size ' + b0.size);
+  if (!near(b0.min[0], 100) || !near(b0.max[2], -50)) throw new Error('synthetic move ' + JSON.stringify(b0));
+  const b1 = bounds3(parsed[1]);
+  if (!near(b1.size[0], 20) || !near(b1.size[2], 10)) throw new Error('synthetic rotation ' + b1.size);
+  if (volumeOf(parsed[0]) <= 0 || !near(volumeOf(parsed[0]), 6000)) throw new Error('synthetic volume ' + volumeOf(parsed[0]));
+
+  // The whole path through parseFile, with THREE absent, reports a clear error instead of throwing.
+  const viaFile = api.parseFile('syn.3mf', zipped.buffer.slice(zipped.byteOffset, zipped.byteOffset + zipped.byteLength), { w: 220, d: 220, h: 250 }, []);
+  if (!viaFile.error && !viaFile.parts) throw new Error('parseFile returned nothing');
+}
+
 console.log('mesh checks passed', {
   box: boxStats.tris,
   hole: holeStats.tris,

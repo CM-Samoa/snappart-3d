@@ -1082,12 +1082,25 @@
         const cam = cameraRef.current;
         if (!cam) return;
         const c = camStateRef.current;
-        c.phi = Math.max(0.1, Math.min(Math.PI / 2 - 0.03, c.phi));
+        // Full orbit: from straight above to straight below the plate.
+        c.phi = Math.max(0.05, Math.min(Math.PI - 0.05, c.phi));
         c.radius = Math.max(20, Math.min(1800, c.radius));
         cam.position.x = c.target.x + c.radius * Math.sin(c.phi) * Math.sin(c.theta);
         cam.position.y = c.target.y + c.radius * Math.cos(c.phi);
         cam.position.z = c.target.z + c.radius * Math.sin(c.phi) * Math.cos(c.theta);
         cam.lookAt(c.target);
+        // Seen from underneath, the plate turns see-through so the bottom of a part
+        // can be inspected.
+        const bedNode = bedGroupRef.current;
+        if (bedNode) {
+          const under = cam.position.y < 0;
+          bedNode.children.forEach((node) => {
+            if (!node.userData || !node.userData.isBed || !node.material) return;
+            node.material.transparent = under;
+            node.material.opacity = under ? 0.16 : 1;
+            node.material.depthWrite = !under;
+          });
+        }
       }, []);
 
       const setCameraPreset = (preset) => {
@@ -1283,6 +1296,7 @@
         plate.receiveShadow = true;
         plate.userData.isBed = true;
         bedGroup.add(plate);
+        updateCamera();
 
         if (showGrid) {
           const divisions = Math.max(4, Math.round(bed.w / gridSpacing));
@@ -1303,7 +1317,7 @@
           new THREE.BufferGeometry().setFromPoints(borderPts),
           new THREE.LineBasicMaterial({ color: tCfg.border })
         ));
-      }, [bedKey, showGrid, gridSpacing, theme]);
+      }, [bedKey, showGrid, gridSpacing, theme, updateCamera]);
 
       // =========================================================================
       // BUILD 3D MESHES & DIRECT SLIDE GIZMOS
@@ -1971,6 +1985,11 @@
         let activePartId = null;
         let activeHandle = null;
         let dragOffset = new THREE.Vector3();
+        // The drag plane stays at the height where the part was grabbed. It used to
+        // follow the part's own height, so stacking moved the plane, the cursor hit
+        // moved with it, the part slid off the stack, dropped, and the cycle repeated.
+        let dragPlaneY = 0;
+        let dragTargetId = null;
 
         const getNDC = (clientX, clientY) => {
           const rect = dom.getBoundingClientRect();
@@ -2110,7 +2129,9 @@
               activePartId = hitId;
               const moving = s.parts.find(p => p.id === hitId);
               if (!moving) return;
-              const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(moving.y || 0));
+              dragPlaneY = hits[0].point.y;
+              dragTargetId = null;
+              const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -dragPlaneY);
               const hitPt = new THREE.Vector3();
               if (!raycaster.ray.intersectPlane(planeAtY, hitPt)) return;
               dragOffset.set(moving.x - hitPt.x, 0, moving.z - hitPt.z);
@@ -2193,7 +2214,8 @@
               let sweep = Math.atan2(e.clientY - cy, e.clientX - cx) - Math.atan2(fromY - cy, fromX - cx);
               if (sweep > Math.PI) sweep -= Math.PI * 2;
               if (sweep < -Math.PI) sweep += Math.PI * 2;
-              const rawDelta = sweep * 180 / Math.PI;
+              const toCamera = [cam.position.x - center.x, cam.position.y - center.y, cam.position.z - center.z];
+              const rawDelta = window.SnapPartMesh.dragRotationDelta(target, axisKey, sweep * 180 / Math.PI, toCamera);
               setParts(prev => prev.map(p => {
                 if (p.id !== target.id) return p;
                 let nextVal = (p[axisKey] || 0) + rawDelta;
@@ -2352,7 +2374,7 @@
 
             getNDC(e.clientX, e.clientY);
             raycaster.setFromCamera(pointer, camera);
-            const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(moving.y || 0));
+            const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -dragPlaneY);
             const hitPt = new THREE.Vector3();
             if (!raycaster.ray.intersectPlane(planeAtY, hitPt)) return;
 
@@ -2361,7 +2383,9 @@
             const placed = window.SnapPartMesh.placeDrag(moving, nx, nz, s.parts, {
               magnetSnap: s.magnetSnap,
               stackMode: s.stackMode,
+              targetId: dragTargetId,
             });
+            dragTargetId = placed.targetId;
 
             while (snapGroupRef.current.children.length) {
               const old = snapGroupRef.current.children[0];
@@ -3566,6 +3590,18 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         },
         clearParts: () => { setParts([]); setSelectedIds([]); },
         selectNone: () => setSelectedIds([]),
+        setCameraAngles: (angles) => {
+          const c = camStateRef.current;
+          if (angles.phi != null) c.phi = angles.phi;
+          if (angles.theta != null) c.theta = angles.theta;
+          updateCamera();
+          const plateNode = bedGroupRef.current && bedGroupRef.current.children.find((n) => n.userData && n.userData.isBed);
+          return {
+            phi: c.phi,
+            cameraY: cameraRef.current.position.y,
+            plateOpacity: plateNode ? plateNode.material.opacity : null,
+          };
+        },
         partDepthOffsets: () => {
           const rootNode = partsGroupRef.current;
           const out = [];

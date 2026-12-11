@@ -62,3 +62,22 @@ test('the drop overlay shows while a file is dragged over the window and clears 
   await expect(page.getByTestId('drop-overlay')).toHaveCount(0);
   await expect(page.getByTestId('part-count')).toHaveText('1');
 });
+
+// Real 3MF files from the 3MF Consortium samples (BSD-2), not slicer exports.
+import fs from 'fs';
+for (const [file, minParts] of [['box_prod.3mf', 1], ['multiple_cylinders.3mf', 2], ['cube_gears_prod_req.3mf', 10], ['components.3mf', 1]]) {
+  test('imports 3MF ' + file + ' through a drop', async ({ page }) => {
+    await ready(page);
+    const bytes = Array.from(fs.readFileSync('tests/fixtures/3mf/' + file));
+    await page.evaluate(({ bytes, file }) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array(bytes)], file));
+      for (const type of ['dragenter', 'dragover', 'drop']) {
+        document.body.dispatchEvent(new DragEvent(type, { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      }
+    }, { bytes, file });
+    await expect.poll(async () => Number(await page.getByTestId('part-count').textContent())).toBeGreaterThanOrEqual(minParts);
+    const toast = await page.evaluate(() => document.documentElement.dataset.lastToast || '');
+    expect(toast).not.toContain('Could not read');
+  });
+}
