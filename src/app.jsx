@@ -411,6 +411,23 @@
       const [xrayMode, setXrayMode] = useState(false);
       const [stackMode, setStackMode] = useState('top'); // 'top' | 'below' | 'bed'
       const [handPanMode, setHandPanMode] = useState(false);
+      const [camSettings, setCamSettings] = useState(() => {
+        const base = { zoomSpeed: 1, panSpeed: 1 };
+        try {
+          const saved = JSON.parse(localStorage.getItem('snappart.camera') || 'null');
+          if (saved) {
+            const z = Number(saved.zoomSpeed);
+            const pn = Number(saved.panSpeed);
+            if (z >= 0.2 && z <= 4) base.zoomSpeed = z;
+            if (pn >= 0.2 && pn <= 4) base.panSpeed = pn;
+          }
+        } catch (err) { /* keep defaults */ }
+        return base;
+      });
+      const [camPanelOpen, setCamPanelOpen] = useState(false);
+      useEffect(() => {
+        try { localStorage.setItem('snappart.camera', JSON.stringify(camSettings)); } catch (err) { /* storage full */ }
+      }, [camSettings]);
       const [activeTool, setActiveTool] = useState('select');
       const [contextMenu, setContextMenu] = useState(null);
 
@@ -622,14 +639,17 @@
         target: new THREE.Vector3(0, 14, 0),
         radius: 315,
         theta: Math.PI / 4,
-        phi: Math.PI / 3.15
+        phi: Math.PI / 3.15,
+        // Where wheel zoom and panning are heading. The camera glides toward these.
+        goalRadius: null,
+        goalTarget: null,
       });
 
       const stateRef = useRef({});
       const actionsRef = useRef({});
       stateRef.current = {
         theme, unit, bedKey, magnetSnap, safeMode, showGrid, gridSpacing, xrayMode,
-        stackMode, handPanMode, activeTool, parts, selectedIds,
+        stackMode, handPanMode, camSettings, activeTool, parts, selectedIds,
         stretchParams, rotateParams, cutParams, holeParams, indentParams, bevelParams, hollowParams,
         addParams, showExportModal, aiSettingsOpen, shortcutsOpen, cheatOpen, aiSettings, aiKey, aiImage
       };
@@ -1242,6 +1262,93 @@
       // THREE.JS INITIALIZATION & LAPTOP TRACKPAD GESTURES
       // =========================================================================
 
+      // Smooth zoom and pan. Input moves the goal; every frame the camera closes part of the gap.
+      const camBasis = (c) => {
+        const forward = new THREE.Vector3(
+          -Math.sin(c.phi) * Math.sin(c.theta),
+          -Math.cos(c.phi),
+          -Math.sin(c.phi) * Math.cos(c.theta)
+        );
+        const right = new THREE.Vector3(Math.cos(c.theta), 0, -Math.sin(c.theta));
+        const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+        return { forward, right, up };
+      };
+      const camGoal = () => {
+        const c = camStateRef.current;
+        if (c.goalRadius == null) c.goalRadius = c.radius;
+        if (!c.goalTarget) c.goalTarget = c.target.clone();
+        return c;
+      };
+      const clearCamGoal = () => {
+        const c = camStateRef.current;
+        c.goalRadius = null;
+        c.goalTarget = null;
+      };
+      // Point under a screen position, on the plane through the goal target that faces the camera.
+      const pointUnderCursor = (clientX, clientY, c) => {
+        const cam = cameraRef.current;
+        const dom = mountRef.current;
+        if (!cam || !dom) return null;
+        const rect = dom.getBoundingClientRect();
+        const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+        const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+        const basis = camBasis(c);
+        const goalTarget = c.goalTarget || c.target;
+        const goalRadius = c.goalRadius == null ? c.radius : c.goalRadius;
+        const eye = goalTarget.clone().addScaledVector(basis.forward, -goalRadius);
+        const halfH = Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2);
+        const dir = basis.forward.clone()
+          .addScaledVector(basis.right, ndcX * halfH * cam.aspect)
+          .addScaledVector(basis.up, ndcY * halfH)
+          .normalize();
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(basis.forward.clone().negate(), goalTarget);
+        const hit = new THREE.Vector3();
+        return new THREE.Ray(eye, dir).intersectPlane(plane, hit) ? hit : null;
+      };
+      // Scale the view about the point under the cursor so that point stays where it is on screen.
+      const zoomBy = (factor, clientX, clientY) => {
+        const c = camGoal();
+        const nextRadius = Math.max(20, Math.min(1800, c.goalRadius * factor));
+        const real = nextRadius / c.goalRadius;
+        const point = pointUnderCursor(clientX, clientY, c);
+        if (point) {
+          const offset = c.goalTarget.clone().sub(point);
+          c.goalTarget.copy(point).addScaledVector(offset, real);
+        }
+        c.goalRadius = nextRadius;
+      };
+      const panBy = (dxPx, dyPx) => {
+        const c = camGoal();
+        const cam = cameraRef.current;
+        const dom = mountRef.current;
+        if (!cam || !dom) return;
+        const basis = camBasis(c);
+        const perPixel = (2 * c.goalRadius * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2)) / Math.max(200, dom.clientHeight);
+        const speed = stateRef.current.camSettings ? stateRef.current.camSettings.panSpeed : 1;
+        c.goalTarget.addScaledVector(basis.right, -dxPx * perPixel * speed);
+        c.goalTarget.addScaledVector(basis.up, dyPx * perPixel * speed);
+      };
+      let lastCamStep = 0;
+      const stepCamera = () => {
+        const c = camStateRef.current;
+        if (c.goalRadius == null && !c.goalTarget) { lastCamStep = 0; return; }
+        const now = performance.now();
+        const dt = lastCamStep ? Math.min(0.1, (now - lastCamStep) / 1000) : 1 / 60;
+        lastCamStep = now;
+        const k = 1 - Math.exp(-dt / 0.075);
+        let moving = false;
+        if (c.goalRadius != null) {
+          const gap = c.goalRadius - c.radius;
+          if (Math.abs(gap) < 0.05) { c.radius = c.goalRadius; c.goalRadius = null; } else { c.radius += gap * k; moving = true; }
+        }
+        if (c.goalTarget) {
+          const gap = c.goalTarget.clone().sub(c.target);
+          if (gap.length() < 0.02) { c.target.copy(c.goalTarget); c.goalTarget = null; } else { c.target.addScaledVector(gap, k); moving = true; }
+        }
+        updateCamera();
+        if (!moving) lastCamStep = 0;
+      };
+
       // XYZ orientation indicator: a small overlay that follows the camera.
       const AXIS_DEFS = [
         { id: 'x', sign: 1, v: [1, 0, 0], color: '#ef4444', label: 'X', theta: Math.PI / 2, phi: Math.PI / 2 },
@@ -1308,6 +1415,7 @@
 
       const setCameraPreset = (preset) => {
         const c = camStateRef.current;
+        clearCamGoal();
         c.target.set(0, 14, 0);
         if (preset === 'front') { c.theta = 0; c.phi = Math.PI / 2 - 0.05; c.radius = 300; }
         else if (preset === 'top') { c.theta = 0; c.phi = 0.12; c.radius = 335; }
@@ -1391,6 +1499,7 @@
         const animate = () => {
           animId = requestAnimationFrame(animate);
           if (!contextLost) renderer.render(scene, camera);
+          stepCamera();
           updateAxisGizmo(camera);
         };
         animate();
@@ -2148,6 +2257,8 @@
         // The drag plane stays at the height where the part was grabbed. It used to
         // follow the part's own height, so stacking moved the plane, the cursor hit
         // moved with it, the part slid off the stack, dropped, and the cycle repeated.
+        let rightMoved = 0;
+        let zoomAnchor = null;
         let dragPlaneY = 0;
         let dragTargetId = null;
 
@@ -2159,6 +2270,8 @@
 
         const onContextMenu = (e) => {
           e.preventDefault();
+          // Alt + right-drag is a zoom, and a drag that moved is not a click.
+          if (e.altKey || rightMoved > 4) { rightMoved = 0; return; }
           getNDC(e.clientX, e.clientY);
           raycaster.setFromCamera(pointer, camera);
 
@@ -2197,6 +2310,14 @@
           getNDC(e.clientX, e.clientY);
           raycaster.setFromCamera(pointer, camera);
 
+          rightMoved = 0;
+          if ((e.button === 2 && e.altKey) || (e.button === 1 && e.ctrlKey)) {
+            // Hold-and-drag zoom: Alt + right-drag, or Ctrl + middle-drag. Drag up to zoom in.
+            e.preventDefault();
+            mode = 'zoomDrag';
+            zoomAnchor = { x: e.clientX, y: e.clientY };
+            return;
+          }
           if (e.button === 2) { mode = 'orbit'; return; }
           if (e.button === 1 || stateRef.current.handPanMode) { mode = 'pan'; return; }
 
@@ -2312,6 +2433,12 @@
           prevY = e.clientY;
           const c = camStateRef.current;
 
+          if (mode === 'zoomDrag' || mode === 'orbit') rightMoved += Math.abs(dx) + Math.abs(dy);
+          if (mode === 'zoomDrag') {
+            const speed = stateRef.current.camSettings ? stateRef.current.camSettings.zoomSpeed : 1;
+            if (zoomAnchor) zoomBy(Math.exp(dy * 0.006 * speed), zoomAnchor.x, zoomAnchor.y);
+            return;
+          }
           if (mode === 'orbit') {
             c.theta -= dx * 0.0075;
             c.phi -= dy * 0.0075;
@@ -2334,12 +2461,7 @@
           }
 
           if (mode === 'pan') {
-            const scale = c.radius * 0.0014;
-            const right = new THREE.Vector3(Math.cos(c.theta), 0, -Math.sin(c.theta));
-            const forward = new THREE.Vector3(Math.sin(c.theta), 0, Math.cos(c.theta));
-            c.target.addScaledVector(right, -dx * scale);
-            c.target.addScaledVector(forward, -dy * scale);
-            updateCamera();
+            panBy(dx, dy);
             return;
           }
 
@@ -2607,20 +2729,18 @@
 
         const onWheel = (e) => {
           e.preventDefault();
-          const c = camStateRef.current;
+          const settings = stateRef.current.camSettings || { zoomSpeed: 1, panSpeed: 1 };
+          // Line-based wheels report small numbers; scale them to pixels.
+          const unit = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? 400 : 1);
 
           if (e.shiftKey) {
-            const scale = c.radius * 0.0014;
-            const right = new THREE.Vector3(Math.cos(c.theta), 0, -Math.sin(c.theta));
-            const forward = new THREE.Vector3(Math.sin(c.theta), 0, Math.cos(c.theta));
-            c.target.addScaledVector(right, e.deltaX * scale);
-            c.target.addScaledVector(forward, e.deltaY * scale);
-            updateCamera();
+            panBy(-(e.deltaX || 0) * unit * 0.6, -(e.deltaY || 0) * unit * 0.6);
             return;
           }
 
-          c.radius += e.deltaY * 0.85;
-          updateCamera();
+          // Small steps: one wheel notch is about 11 percent, and the camera glides there.
+          const delta = Math.max(-120, Math.min(120, e.deltaY * unit));
+          zoomBy(Math.exp(delta * 0.0011 * settings.zoomSpeed), e.clientX, e.clientY);
         };
 
         dom.addEventListener('contextmenu', onContextMenu);
@@ -3876,6 +3996,15 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
           const rect = mountRef.current.getBoundingClientRect();
           return { x: (v.x * 0.5 + 0.5) * rect.width + rect.left, y: (-v.y * 0.5 + 0.5) * rect.height + rect.top };
         },
+        cameraState: () => {
+          const c = camStateRef.current;
+          return {
+            radius: c.radius, goalRadius: c.goalRadius, theta: c.theta, phi: c.phi,
+            target: [c.target.x, c.target.y, c.target.z],
+            goalTarget: c.goalTarget ? [c.goalTarget.x, c.goalTarget.y, c.goalTarget.z] : null,
+            settings: stateRef.current.camSettings,
+          };
+        },
         setCameraAngles: (angles) => {
           const c = camStateRef.current;
           if (angles.phi != null) c.phi = angles.phi;
@@ -4140,7 +4269,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             )}
 
             {/* 3. 3D BUILD VIEWPORT */}
-            <div ref={mountRef} data-testid="viewport" className="flex-1 h-full w-full relative cursor-grab active:cursor-grabbing">
+            <div ref={mountRef} data-testid="viewport" title="Wheel zoom, Alt + right-drag or Ctrl + middle-drag zoom, right-drag orbit, middle-drag or Shift + wheel pan" className="flex-1 h-full w-full relative cursor-grab active:cursor-grabbing">
               {glStatus !== 'ok' && (
                 <div data-testid="gl-status" role="alert" className="absolute inset-0 flex items-center justify-center z-30 bg-slate-950/90">
                   <div className="glass-panel border border-rose-500/60 rounded-2xl px-5 py-4 text-center max-w-md">
@@ -4194,8 +4323,42 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               >
                 Pan
               </button>
-              <button onClick={() => { camStateRef.current.radius -= 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">+</button>
-              <button onClick={() => { camStateRef.current.radius += 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">−</button>
+              <button onClick={() => { clearCamGoal(); camStateRef.current.radius -= 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">+</button>
+              <button onClick={() => { clearCamGoal(); camStateRef.current.radius += 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">−</button>
+              <div className="w-px h-5 bg-slate-700 mx-0.5"></div>
+              <div className="relative">
+                <button
+                  data-testid="camera-settings-open"
+                  onClick={() => setCamPanelOpen(o => !o)}
+                  title="Camera controls and sensitivity"
+                  className={`px-2.5 py-1 rounded-xl text-xs font-medium transition ${camPanelOpen ? 'bg-sky-500/25 text-sky-300' : 'text-slate-300 hover:text-white hover:bg-slate-800'}`}
+                >
+                  Camera
+                </button>
+                {camPanelOpen && (
+                  <div data-testid="camera-settings" className="absolute bottom-full left-0 mb-2 w-72 glass-panel border border-slate-700 rounded-2xl p-3 shadow-2xl text-xs text-slate-300 space-y-2.5 z-30">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white">Camera</span>
+                      <button type="button" onClick={() => setCamPanelOpen(false)} className="text-slate-400 hover:text-white px-1" aria-label="Close camera settings">✕</button>
+                    </div>
+                    <label className="block">Zoom speed <strong data-testid="cam-zoom-value" className="text-sky-300">{camSettings.zoomSpeed.toFixed(2)}×</strong>
+                      <input data-testid="cam-zoom-speed" type="range" min="0.2" max="4" step="0.05" value={camSettings.zoomSpeed} onChange={(e) => setCamSettings(prev => ({ ...prev, zoomSpeed: Number(e.target.value) }))} className="w-full" />
+                    </label>
+                    <label className="block">Pan speed <strong data-testid="cam-pan-value" className="text-sky-300">{camSettings.panSpeed.toFixed(2)}×</strong>
+                      <input data-testid="cam-pan-speed" type="range" min="0.2" max="4" step="0.05" value={camSettings.panSpeed} onChange={(e) => setCamSettings(prev => ({ ...prev, panSpeed: Number(e.target.value) }))} className="w-full" />
+                    </label>
+                    <button data-testid="cam-reset" type="button" onClick={() => setCamSettings({ zoomSpeed: 1, panSpeed: 1 })} className="px-2 py-1 rounded-lg border border-slate-600 hover:bg-slate-800">Reset to 1×</button>
+                    <ul data-testid="camera-help" className="text-[11px] text-slate-400 space-y-0.5 border-t border-slate-700 pt-2">
+                      <li><strong className="text-slate-200">Wheel / pinch:</strong> zoom toward the cursor</li>
+                      <li><strong className="text-slate-200">Alt + right-drag:</strong> zoom (drag up = in)</li>
+                      <li><strong className="text-slate-200">Ctrl + middle-drag:</strong> zoom (drag up = in)</li>
+                      <li><strong className="text-slate-200">Right-drag:</strong> orbit</li>
+                      <li><strong className="text-slate-200">Middle-drag or Pan button:</strong> pan</li>
+                      <li><strong className="text-slate-200">Shift + wheel:</strong> pan</li>
+                    </ul>
+                  </div>
+                )}
+              </div>
               <div className="w-px h-5 bg-slate-700 mx-0.5"></div>
               <button
                 onClick={() => setShowGrid(g => !g)}
@@ -4233,12 +4396,15 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               <span>•</span>
               <span><strong className="text-slate-200">Scroll / Pinch:</strong> Zoom</span>
               <span>•</span>
+              <span><strong className="text-slate-200">Alt + Right-Drag:</strong> Zoom</span>
+              <span>•</span>
               <span><strong className="text-slate-200">Right-Click:</strong> Menu</span>
             </div>
 
             {/* RIGHT-CLICK CONTEXT MENU */}
             {contextMenu && (
               <div
+                data-testid="context-menu"
                 style={{ left: contextMenu.x, top: contextMenu.y }}
                 onClick={(e) => e.stopPropagation()}
                 className="fixed z-50 w-56 glass-panel border border-slate-700 rounded-2xl shadow-2xl py-1.5 text-xs overflow-hidden"
@@ -5351,6 +5517,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   <p className="text-slate-400">{preset.hint}</p>
                   <label className="block text-slate-400">Base URL
                     <input data-testid="ai-base-url" value={baseUrlValue} onChange={(e) => setAiSettings(prev => ({ ...prev, urls: { ...prev.urls, [preset.id]: e.target.value } }))} placeholder="http://100.66.193.22:11434" className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
+                    <span data-testid="ai-effective-url" className="block mt-1 text-[11px] text-slate-500">Calls go to: {window.SnapPartAI.normalizeBase(preset, currentBaseUrl()) || '(enter a Base URL)'}</span>
                   </label>
                   <label className="block text-slate-400">{preset.needsKey ? 'API key' : 'API key (optional)'}
                     <span className="mt-1 flex gap-1.5">

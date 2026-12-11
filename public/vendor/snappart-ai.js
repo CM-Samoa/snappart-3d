@@ -27,6 +27,8 @@
   function normalizeBase(preset, baseUrl) {
     let value = String(baseUrl || '').trim();
     if (!value) value = preset && preset.baseUrl ? preset.baseUrl : '';
+    // "192.168.1.5:11434" and "localhost:11434" are accepted without the http://.
+    if (value && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = 'http://' + value;
     value = value.replace(/\/+$/, '');
     if (preset && preset.kind === 'ollama') value = value.replace(/\/v1$/i, '');
     return value;

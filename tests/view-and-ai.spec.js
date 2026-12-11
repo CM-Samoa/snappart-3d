@@ -181,3 +181,54 @@ test('a refused connection says it could not reach, and three identical failures
   const repeats = (text.match(/Couldn't reach/g) || []).length;
   expect(repeats).toBeLessThanOrEqual(2);
 });
+
+test('Ollama (local) uses the Base URL you type instead of always calling localhost:11434', async ({ page }) => {
+  const { server, state } = await slowOllama({ delay: 50 });
+  const hits = [];
+  await page.route('**/localhost:11434/**', (route) => { hits.push(route.request().url()); route.abort(); });
+  await addBox(page);
+  await page.getByTestId('open-ai').click();
+  await page.getByTestId('ai-settings-open').click();
+  await expect(page.getByTestId('ai-provider')).toHaveValue('ollama');
+  await page.getByTestId('ai-base-url').fill('http://127.0.0.1:' + server.address().port);
+  await page.getByTestId('ai-model').fill('slow:1b');
+  await page.getByTestId('ai-refresh-models').click();
+  await expect(page.getByTestId('ai-settings')).toContainText(/Found 1 model/i);
+  await page.getByTestId('close-ai-settings').click();
+  await page.getByTestId('ai-connect').click();
+  await page.getByTestId('ai-input').fill('make it 66mm wide');
+  await page.getByTestId('ai-input').press('Enter');
+  await expect.poll(async () => page.evaluate(() => window.SnapPartApp.getParts()[0].w), { timeout: 30000 }).toBeCloseTo(66, 0);
+  expect(state.chats).toBe(1);
+  expect(hits).toEqual([]);
+  // The URL is remembered between launches, and every other provider keeps its own URL.
+  await page.reload();
+  await page.waitForFunction(() => window.SnapPartApp && window.SnapPartApp.ready());
+  await page.getByTestId('open-ai').click();
+  await page.getByTestId('ai-settings-open').click();
+  await expect(page.getByTestId('ai-base-url')).toHaveValue('http://127.0.0.1:' + server.address().port);
+  server.close();
+});
+
+test('every provider calls the Base URL you enter, and the settings show where calls go', async ({ page }) => {
+  const providers = await page.evaluate(() => window.SnapPartAI.PRESETS.map((p) => p.id));
+  expect(providers.length).toBeGreaterThanOrEqual(9);
+  await page.getByTestId('open-ai').click();
+  await page.getByTestId('ai-settings-open').click();
+  for (const id of providers) {
+    await page.getByTestId('ai-provider').selectOption(id);
+    await page.getByTestId('ai-base-url').fill('http://192.0.2.7:9999/custom');
+    const shown = await page.getByTestId('ai-effective-url').innerText();
+    expect(shown).toContain('192.0.2.7:9999/custom');
+    expect(shown).not.toContain('11434');
+  }
+  // A URL typed without http:// still works.
+  await page.getByTestId('ai-provider').selectOption('ollama');
+  await page.getByTestId('ai-base-url').fill('192.0.2.7:11434');
+  await expect(page.getByTestId('ai-effective-url')).toContainText('http://192.0.2.7:11434');
+  const urls = await page.evaluate(() => {
+    const a = window.SnapPartAI;
+    return a.PRESETS.map((p) => a.normalizeBase(p, 'host.example:1234/v1/'));
+  });
+  expect(urls.every((u) => u.startsWith('http://host.example:1234'))).toBe(true);
+});
