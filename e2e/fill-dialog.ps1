@@ -98,18 +98,32 @@ foreach ($edit in $edits) {
 if (-not $target -and $edits.Count -gt 0) { $target = $edits.Item($edits.Count - 1) }
 if (-not $target) { throw "The file name box was not found in '$([SnapDialogWin]::TextOf($dialogHandle))'." }
 
-Add-Type -AssemblyName System.Windows.Forms
-function Escape-SendKeys([string]$text) {
-  $out = $text
-  foreach ($ch in @('+', '^', '%', '~', '(', ')', '{', '}', '[', ']')) {
-    $out = $out.Replace($ch, '{' + $ch + '}')
+$value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+$value.SetValue($FilePath)
+Start-Sleep -Milliseconds 300
+$written = $value.Current.Value
+$ok = $dialog.FindFirst(
+  [System.Windows.Automation.TreeScope]::Descendants,
+  (New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+    '1'))
+)
+if (-not $ok) {
+  foreach ($typeName in @('Button', 'SplitButton')) {
+    $buttons = $dialog.FindAll(
+      [System.Windows.Automation.TreeScope]::Descendants,
+      (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::$typeName))
+    )
+    foreach ($item in $buttons) {
+      $label = ($item.Current.Name -replace '&', '')
+      if ($label -eq $buttonName) { $ok = $item; break }
+    }
+    if ($ok) { break }
   }
-  return $out
 }
-$target.SetFocus()
-Start-Sleep -Milliseconds 200
-[System.Windows.Forms.SendKeys]::SendWait('^a')
-[System.Windows.Forms.SendKeys]::SendWait((Escape-SendKeys $FilePath))
-Start-Sleep -Milliseconds 250
-[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-Write-Output "dialog-$Kind $FilePath"
+if (-not $ok) { throw "The $buttonName button was not found. File name box reads '$written'." }
+$invoke = $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+$invoke.Invoke()
+Write-Output "dialog-$Kind $FilePath box=$written"
