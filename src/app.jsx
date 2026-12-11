@@ -2613,7 +2613,7 @@
 
       const importBytes = async (filename, bytes) => {
         const bed = PRINTER_BEDS[stateRef.current.bedKey] || PRINTER_BEDS.std;
-        const parsed = window.SnapPartMesh.parseFile(filename, bytes, bed);
+        const parsed = window.SnapPartMesh.parseFile(filename, bytes, bed, stateRef.current.parts);
         if (!parsed || parsed.error) {
           showToast(parsed && parsed.error ? parsed.error : 'Could not read that file.');
           return parsed;

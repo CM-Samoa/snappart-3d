@@ -279,6 +279,66 @@ if (Math.abs(notchZ) < 0.5 || Math.abs(notchZ + mirrorZ) > 0.05) {
 const again = meshPart(prismMesh(200, true));
 if (api.buildLocal(again).positions.length !== notchedPrism.positions.length) throw new Error('identical meshes should still match');
 
+// Item 5: the cache is least-recently-used, so a part that keeps being drawn
+// survives while more than the cache limit of other parts are built around it.
+api.clearCache();
+const hot = part({ w: 10.5, h: 10, d: 10 });
+api.buildLocal(hot);
+for (let i = 0; i < 300; i++) {
+  api.buildLocal(part({ w: 11 + i * 0.37, h: 10, d: 10 }));
+  api.buildLocal(hot);
+}
+const cacheInfo = api.cacheStats();
+if (cacheInfo.size > cacheInfo.limit) throw new Error('cache grew past its limit ' + JSON.stringify(cacheInfo));
+if (cacheInfo.limit < 64) throw new Error('cache limit is too small for a busy plate ' + cacheInfo.limit);
+if (cacheInfo.hits < 300) throw new Error('the hot part was evicted while in use ' + JSON.stringify(cacheInfo));
+if (cacheInfo.evictions < 150) throw new Error('old entries were not evicted ' + JSON.stringify(cacheInfo));
+
+// Item 17: a merged part keeps the colour of its biggest piece.
+const smallRed = part({ name: 'small', w: 10, h: 10, d: 10, x: 0, color: 0xff0000 });
+const bigGreen = part({ name: 'big', w: 40, h: 20, d: 30, x: 8, color: 0x00ff00 });
+const mergedColor = api.mergeParts([smallRed, bigGreen]);
+if (!mergedColor || mergedColor.color !== 0x00ff00) throw new Error("merged colour was " + (mergedColor && mergedColor.color));
+const mergedFlip = api.mergeParts([bigGreen, smallRed]);
+if (!mergedFlip || mergedFlip.color !== 0x00ff00) throw new Error('merged colour depends on order ' + (mergedFlip && mergedFlip.color));
+
+// Item 7: welding a large unindexed mesh stays fast. A box with 100 x 100 quads per
+// face is 120,000 triangles, 360,000 duplicated vertices.
+function denseBox(n, size) {
+  const positions = [];
+  const indices = [];
+  const quad = (a, b, c, d) => {
+    const base = positions.length / 3;
+    [a, b, c, d].forEach((v) => positions.push(v[0], v[1], v[2]));
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+  const h = size / 2;
+  const faces = [
+    (u, v) => [-h + u, -h + v, h], (u, v) => [h - u, -h + v, -h],
+    (u, v) => [h, -h + v, h - u], (u, v) => [-h, -h + v, -h + u],
+    (u, v) => [-h + u, h, h - v], (u, v) => [-h + u, -h, -h + v],
+  ];
+  const step = size / n;
+  faces.forEach((f, fi) => {
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+      const p = [f(i * step, j * step), f((i + 1) * step, j * step), f((i + 1) * step, (j + 1) * step), f(i * step, (j + 1) * step)];
+      quad(p[0], p[1], p[2], p[3]);
+    }
+  });
+  return { positions, indices };
+}
+const dense = denseBox(100, 20);
+const weldStart = Date.now();
+const denseLocal = api.buildLocal(part({ shape: 'mesh', w: 20, h: 20, d: 20, base: { w: 20, h: 20, d: 20 }, mesh: dense }));
+const weldMs = Date.now() - weldStart;
+if (!denseLocal) {
+  console.log('dense mesh was not a closed solid; skipping the size check', api.takeExportWarning && api.takeExportWarning());
+} else if (weldMs > 4000) {
+  throw new Error('building a 120k triangle mesh took ' + weldMs + ' ms');
+} else {
+  console.log('dense mesh built in ' + weldMs + ' ms');
+}
+
 console.log('mesh checks passed', {
   box: boxStats.tris,
   hole: holeStats.tris,

@@ -172,11 +172,30 @@
     });
   }
 
-  function remember(key, value) {
+  // Least-recently-used cache. Reads move an entry to the newest slot, so a scene
+  // with more parts than slots keeps the ones that are actually being drawn.
+  const CACHE_LIMIT = 128;
+  const cacheCounters = { hits: 0, misses: 0, evictions: 0 };
+
+  function recall(key) {
+    if (!cache.has(key)) {
+      cacheCounters.misses += 1;
+      return undefined;
+    }
+    const value = cache.get(key);
+    cache.delete(key);
     cache.set(key, value);
-    if (cache.size > 24) {
+    cacheCounters.hits += 1;
+    return value;
+  }
+
+  function remember(key, value) {
+    cache.delete(key);
+    cache.set(key, value);
+    while (cache.size > CACHE_LIMIT) {
       const oldest = cache.keys().next().value;
       cache.delete(oldest);
+      cacheCounters.evictions += 1;
     }
     return value;
   }
@@ -245,32 +264,58 @@
     return { positions, indices };
   }
 
+  // Merge vertices that sit within 0.001 of each other. Coordinates are rounded to
+  // integers and hashed into an open-addressing table, so there are no string keys
+  // and no per-vertex allocations. Large imports used to spend seconds here.
   function weldTriangles(positions, indices) {
-    const map = new Map();
-    const remap = new Array(positions.length / 3);
-    const unique = [];
-    for (let i = 0; i < positions.length; i += 3) {
-      const x = positions[i];
-      const y = positions[i + 1];
-      const z = positions[i + 2];
-      const key = Math.round(x * 1000) + ',' + Math.round(y * 1000) + ',' + Math.round(z * 1000);
-      let id = map.get(key);
-      if (id == null) {
-        id = unique.length / 3;
-        map.set(key, id);
-        unique.push(x, y, z);
+    const count = positions.length / 3;
+    let size = 16;
+    while (size < count * 2) size <<= 1;
+    const mask = size - 1;
+    const table = new Int32Array(size).fill(-1);
+    const qx = new Int32Array(count);
+    const qy = new Int32Array(count);
+    const qz = new Int32Array(count);
+    const unique = new Float32Array(positions.length);
+    const remap = new Uint32Array(count);
+    let used = 0;
+    for (let v = 0; v < count; v++) {
+      const x = positions[v * 3];
+      const y = positions[v * 3 + 1];
+      const z = positions[v * 3 + 2];
+      const ix = Math.round(x * 1000) | 0;
+      const iy = Math.round(y * 1000) | 0;
+      const iz = Math.round(z * 1000) | 0;
+      let slot = (Math.imul(ix, 73856093) ^ Math.imul(iy, 19349663) ^ Math.imul(iz, 83492791)) & mask;
+      let id = -1;
+      for (;;) {
+        const found = table[slot];
+        if (found < 0) break;
+        if (qx[found] === ix && qy[found] === iy && qz[found] === iz) { id = found; break; }
+        slot = (slot + 1) & mask;
       }
-      remap[i / 3] = id;
+      if (id < 0) {
+        id = used++;
+        table[slot] = id;
+        qx[id] = ix; qy[id] = iy; qz[id] = iz;
+        unique[id * 3] = x; unique[id * 3 + 1] = y; unique[id * 3 + 2] = z;
+      }
+      remap[v] = id;
     }
-    const tris = [];
+    const tris = new Uint32Array(indices.length);
+    let written = 0;
     for (let i = 0; i < indices.length; i += 3) {
       const a = remap[indices[i]];
       const b = remap[indices[i + 1]];
       const c = remap[indices[i + 2]];
-      if (a !== b && b !== c && a !== c) tris.push(a, b, c);
+      if (a !== b && b !== c && a !== c) {
+        tris[written++] = a;
+        tris[written++] = b;
+        tris[written++] = c;
+      }
     }
-    if (tris.length < 3) return null;
-    return { positions: new Float32Array(unique), indices: new Uint32Array(tris) };
+    if (written < 3) return null;
+    return { positions: unique.slice(0, used * 3), indices: tris.slice(0, written) };
   }
 
   function displayTriangles(part) {
@@ -612,7 +657,8 @@
   function buildLocal(part) {
     if (!part || !isReady()) return null;
     const key = signature(part);
-    if (cache.has(key)) return cache.get(key);
+    const hit = recall(key);
+    if (hit !== undefined) return hit;
     const baked = buildFresh(part);
     if (!baked) return null;
     return remember(key, baked);
@@ -991,6 +1037,20 @@
     }
   }
 
+  // The merged part keeps the colour of the biggest piece that went into it.
+  function largestPartColor(parts) {
+    let best = null;
+    let bestVolume = -1;
+    parts.forEach((part) => {
+      const volume = Math.max(0, part.w || 0) * Math.max(0, part.h || 0) * Math.max(0, part.d || 0);
+      if (part.color != null && volume > bestVolume) {
+        best = part.color;
+        bestVolume = volume;
+      }
+    });
+    return best == null ? 0x60a5fa : best;
+  }
+
   function mergeParts(parts) {
     const wasm = wasmApi();
     if (!wasm || !parts || parts.length < 2) return null;
@@ -1021,7 +1081,7 @@
         acc = acc ? track.keep(acc.add(solid)) : solid;
       }
       if (!acc || acc.isEmpty()) return null;
-      return meshPartFromSolid(acc, 'Merged Solid', 0x60a5fa, { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, dropToBed: false });
+      return meshPartFromSolid(acc, 'Merged Solid', largestPartColor(parts), { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, dropToBed: false });
     } catch (err) {
       root.SnapPartMeshError = err && err.message ? String(err.message) : 'merge-failed';
       return null;
@@ -1133,8 +1193,9 @@
       for (let i = 0; i < names.length; i++) {
         if (!/\.model$/i.test(names[i])) continue;
         const text = fflate.strFromU8(files[names[i]]);
-        const match = text.match(/<model\b[^>]*\bunit="([^"]+)"/i);
-        if (match && UNIT_TO_MM[match[1]] != null) return UNIT_TO_MM[match[1]];
+        const match = text.match(/<model\b[^>]*?\bunit\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+        const unit = match ? String(match[1] != null ? match[1] : match[2]).trim().toLowerCase() : '';
+        if (unit && UNIT_TO_MM[unit] != null) return UNIT_TO_MM[unit];
       }
     } catch (err) { /* loader will report the failure */ }
     return 1;
@@ -1147,50 +1208,107 @@
   function harvest(rootObject, axis, scale) {
     const meshes = [];
     function walk(node) {
-      if (node.isMesh && node.geometry) meshes.push(node);
+      if (node.isMesh && node.geometry && node.geometry.getAttribute('position')) meshes.push(node);
       (node.children || []).forEach(walk);
     }
     walk(rootObject);
-    const positions = [];
-    const indices = [];
-    let color = null;
+    // Size the output once and fill it by index. Pushing three numbers per vertex
+    // and cloning every geometry made big imports freeze the window.
+    let vertexTotal = 0;
+    let indexTotal = 0;
     meshes.forEach((mesh) => {
-      const source = mesh.geometry.clone();
+      const attr = mesh.geometry.getAttribute('position');
+      vertexTotal += attr.count;
+      indexTotal += mesh.geometry.index ? mesh.geometry.index.count : attr.count;
+    });
+    // These stay plain arrays: the undo history snapshots parts with JSON.stringify.
+    const positions = new Array(vertexTotal * 3);
+    const indices = new Array(indexTotal);
+    let color = null;
+    let vOut = 0;
+    let iOut = 0;
+    meshes.forEach((mesh) => {
+      const geometry = mesh.geometry;
+      const attr = geometry.getAttribute('position');
       mesh.updateWorldMatrix(true, false);
-      source.applyMatrix4(mesh.matrixWorld);
-      const attr = source.getAttribute('position');
-      if (!attr) {
-        source.dispose();
-        return;
-      }
-      const base = positions.length / 3;
+      const m = mesh.matrixWorld.elements;
+      const base = vOut;
       for (let i = 0; i < attr.count; i++) {
-        let x = attr.getX(i) * scale;
-        let y = attr.getY(i) * scale;
-        let z = attr.getZ(i) * scale;
+        const px = attr.getX(i);
+        const py = attr.getY(i);
+        const pz = attr.getZ(i);
+        const w = 1 / (m[3] * px + m[7] * py + m[11] * pz + m[15]);
+        let x = (m[0] * px + m[4] * py + m[8] * pz + m[12]) * w * scale;
+        let y = (m[1] * px + m[5] * py + m[9] * pz + m[13]) * w * scale;
+        let z = (m[2] * px + m[6] * py + m[10] * pz + m[14]) * w * scale;
         if (axis === 'zup') {
-          const converted = zUpToYUp(x, y, z);
-          x = converted[0];
-          y = converted[1];
-          z = converted[2];
+          const t = y;
+          y = z;
+          z = -t;
         }
-        positions.push(x, y, z);
+        positions[vOut * 3] = x;
+        positions[vOut * 3 + 1] = y;
+        positions[vOut * 3 + 2] = z;
+        vOut += 1;
       }
-      if (source.index) {
-        const index = source.index.array;
-        for (let i = 0; i < index.length; i++) indices.push(index[i] + base);
+      if (geometry.index) {
+        const index = geometry.index;
+        for (let i = 0; i < index.count; i++) indices[iOut++] = index.getX(i) + base;
       } else {
-        for (let i = 0; i < attr.count; i++) indices.push(base + i);
+        for (let i = 0; i < attr.count; i++) indices[iOut++] = base + i;
       }
       if (color == null && mesh.material && mesh.material.color && mesh.material.color.getHex) {
         color = mesh.material.color.getHex();
       }
-      source.dispose();
     });
     return { positions, indices, color };
   }
 
-  function placeOnBed(objects, bed) {
+  // Footprint of a part on the plate, using its real mesh bounds when it has them.
+  function footprintOf(part) {
+    let box = null;
+    try { box = worldBounds(part); } catch (err) { box = null; }
+    if (box) return { minX: box.min[0], maxX: box.max[0], minZ: box.min[2], maxZ: box.max[2] };
+    const hw = (part.w || 0) / 2;
+    const hd = (part.d || 0) / 2;
+    return { minX: (part.x || 0) - hw, maxX: (part.x || 0) + hw, minZ: (part.z || 0) - hd, maxZ: (part.z || 0) + hd };
+  }
+
+  // Find the plate position closest to the centre where a footprint of the given
+  // size does not overlap anything already on the plate. Falls back to the centre
+  // when the plate is full, so an import is never lost.
+  function freeSpot(width, depth, bed, existing) {
+    const parts = (existing || []).filter((part) => part && part.w > 0 && part.d > 0);
+    if (!parts.length) return { x: 0, z: 0, moved: false };
+    const boxes = parts.map(footprintOf);
+    const gap = 3;
+    const halfW = (bed.w || 220) / 2;
+    const halfD = (bed.d || 220) / 2;
+    const free = (x, z) => {
+      if (x - width / 2 < -halfW || x + width / 2 > halfW || z - depth / 2 < -halfD || z + depth / 2 > halfD) return false;
+      for (let i = 0; i < boxes.length; i++) {
+        const b = boxes[i];
+        if (x + width / 2 + gap > b.minX && x - width / 2 - gap < b.maxX && z + depth / 2 + gap > b.minZ && z - depth / 2 - gap < b.maxZ) return false;
+      }
+      return true;
+    };
+    if (free(0, 0)) return { x: 0, z: 0, moved: false };
+    const step = 5;
+    let best = null;
+    let bestDist = Infinity;
+    for (let x = -halfW; x <= halfW; x += step) {
+      for (let z = -halfD; z <= halfD; z += step) {
+        const dist = x * x + z * z;
+        if (dist < bestDist && free(x, z)) {
+          best = { x, z };
+          bestDist = dist;
+        }
+      }
+    }
+    return best ? { x: best.x, z: best.z, moved: true } : { x: 0, z: 0, moved: false };
+  }
+
+  function placeOnBed(objects, bed, existing) {
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     objects.forEach((object) => {
       const pos = object.positions;
@@ -1204,17 +1322,23 @@
     const sizeX = maxX - minX;
     const sizeY = maxY - minY;
     const sizeZ = maxZ - minZ;
-    const limit = Math.min(bed.w || 220, bed.d || 220) * 0.92;
-    const maxDim = Math.max(sizeX, sizeY, sizeZ);
-    const fit = maxDim > limit && maxDim > 0 ? limit / maxDim : 1;
+    // Fit the whole import inside the plate footprint and under the build height.
+    const bedW = bed.w || 220;
+    const bedD = bed.d || 220;
+    const bedH = bed.h || 250;
+    let fit = 1;
+    if (sizeX > 0) fit = Math.min(fit, (bedW * 0.92) / sizeX);
+    if (sizeZ > 0) fit = Math.min(fit, (bedD * 0.92) / sizeZ);
+    if (sizeY > 0) fit = Math.min(fit, (bedH * 0.98) / sizeY);
     const cx = (minX + maxX) / 2;
     const cz = (minZ + maxZ) / 2;
+    const spot = freeSpot(sizeX * fit, sizeZ * fit, bed, existing);
     objects.forEach((object) => {
       const pos = object.positions;
       for (let i = 0; i < pos.length; i += 3) {
-        pos[i] = (pos[i] - cx) * fit;
+        pos[i] = (pos[i] - cx) * fit + spot.x;
         pos[i + 1] = (pos[i + 1] - minY) * fit;
-        pos[i + 2] = (pos[i + 2] - cz) * fit;
+        pos[i + 2] = (pos[i + 2] - cz) * fit + spot.z;
       }
     });
     const palette = [0x38bdf8, 0x818cf8, 0x34d399, 0xf472b6, 0xfbbf24, 0xf97316];
@@ -1252,7 +1376,7 @@
         mesh: { positions: local, indices: object.indices },
       };
     });
-    return { parts, scaled: fit !== 1, scale: fit };
+    return { parts, scaled: fit !== 1, scale: fit, moved: spot.moved };
   }
 
   function groupToObjects(group, axis, scale, baseName, perChild) {
@@ -1280,7 +1404,7 @@
     return String(name || 'Imported').replace(/\.[^.]+$/, '') || 'Imported';
   }
 
-  function parseFile(filename, data, bed) {
+  function parseFile(filename, data, bed, existing) {
     const THREE = root.THREE;
     const ext = extensionOf(filename);
     if (ext !== 'stl' && ext !== '3mf' && ext !== 'obj') {
@@ -1309,10 +1433,10 @@
         disposeGroup(group);
       }
       if (!objects.length) return { error: 'That file did not contain a 3D mesh.' };
-      const placed = placeOnBed(objects, bedSize);
+      const placed = placeOnBed(objects, bedSize, existing);
       let triangles = 0;
       placed.parts.forEach((part) => { triangles += part.mesh.indices.length / 3; });
-      const scaledNote = placed.scaled ? ' Scaled to fit the build plate.' : '';
+      const scaledNote = (placed.scaled ? ' Scaled to fit the build plate.' : '') + (placed.moved ? ' Placed in free space.' : '');
       return {
         parts: placed.parts,
         message: 'Imported ' + filename + ' (' + placed.parts.length + ' part' + (placed.parts.length === 1 ? '' : 's') + ', ' + triangles + ' triangles).' + scaledNote,
@@ -1337,6 +1461,7 @@
     worldBounds,
     worldToLocal,
     rotateXYZ,
-    clearCache() { cache.clear(); },
+    clearCache() { cache.clear(); cacheCounters.hits = 0; cacheCounters.misses = 0; cacheCounters.evictions = 0; },
+    cacheStats() { return { size: cache.size, limit: CACHE_LIMIT, hits: cacheCounters.hits, misses: cacheCounters.misses, evictions: cacheCounters.evictions }; },
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
