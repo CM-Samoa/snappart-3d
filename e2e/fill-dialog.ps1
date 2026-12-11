@@ -22,11 +22,16 @@ public class SnapDialogWin {
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   public static void ClickHwnd(IntPtr hWnd) { PostMessage(hWnd, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
-  public static IntPtr FindLabeled(IntPtr parent, string title) {
+  public static List<string> MatchClasses = new List<string>();
+  public static IntPtr FindButton(IntPtr parent, string title) {
     IntPtr found = IntPtr.Zero;
+    MatchClasses.Clear();
     EnumChildWindows(parent, (hWnd, lParam) => {
       var text = TextOf(hWnd).Replace("&", "");
-      if (text == title) { found = hWnd; return false; }
+      if (text != title) return true;
+      var klass = ClassOf(hWnd);
+      MatchClasses.Add(klass);
+      if (klass == "Button") found = hWnd;
       return true;
     }, IntPtr.Zero);
     return found;
@@ -114,12 +119,12 @@ $value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pat
 $value.SetValue($FilePath)
 Start-Sleep -Milliseconds 300
 $written = $value.Current.Value
-$nativeOk = [SnapDialogWin]::FindLabeled($dialogHandle, $buttonName)
-if ($nativeOk -ne [IntPtr]::Zero) {
-  [SnapDialogWin]::ClickHwnd($nativeOk)
-  Write-Output "dialog-$Kind $FilePath box=$written button=hwnd"
-  exit 0
+$nativeOk = [SnapDialogWin]::FindButton($dialogHandle, $buttonName)
+if ($nativeOk -eq [IntPtr]::Zero) {
+  throw "No $buttonName button window. File name box reads '$written'. Classes: $([SnapDialogWin]::MatchClasses -join ', ')"
 }
+[SnapDialogWin]::ClickHwnd($nativeOk)
+Write-Output "dialog-$Kind $FilePath box=$written button=Button"
 $ok = $null
 $labels = @()
 foreach ($typeName in @('Button', 'SplitButton')) {
