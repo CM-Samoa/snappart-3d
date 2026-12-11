@@ -69,6 +69,13 @@ jobs:
         run: winget install --id gerardog.gsudo --exact --version 2.6.1 --source winget --installer-type wix --silent --accept-package-agreements --accept-source-agreements
       - name: Build the release executable
         run: npx tauri build
+      - name: Upload the Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: snappart-3d-windows-installer
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

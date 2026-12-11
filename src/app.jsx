@@ -3374,7 +3374,58 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
           setTimeout(() => resolve(made.map((item) => item.id)), 30);
         }),
         combineSelected: () => mergeSelectedParts(),
+        gpuInfo: () => {
+          const renderer = rendererRef.current;
+          if (!renderer) return null;
+          const gl = renderer.getContext();
+          const ext = gl.getExtension('WEBGL_debug_renderer_info');
+          return {
+            renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+            vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+            version: gl.getParameter(gl.VERSION),
+            depthBits: gl.getParameter(gl.DEPTH_BITS),
+            samples: gl.getParameter(gl.SAMPLES),
+            webgl2: !!renderer.capabilities.isWebGL2,
+            precision: renderer.capabilities.precision,
+          };
+        },
+        // Diagnostic hook for the packaged-app stripe test: switch shadows and
+        // related depth settings live without rebuilding the scene.
+        renderDebug: (opts) => {
+          const renderer = rendererRef.current;
+          const light = keyLightRef.current;
+          const root = partsGroupRef.current;
+          if (!renderer || !light) return false;
+          const o = opts || {};
+          if (o.shadows != null) {
+            renderer.shadowMap.enabled = !!o.shadows;
+            light.castShadow = !!o.shadows;
+          }
+          if (o.shadowType) {
+            renderer.shadowMap.type = { basic: THREE.BasicShadowMap, pcf: THREE.PCFShadowMap, pcfsoft: THREE.PCFSoftShadowMap }[o.shadowType];
+          }
+          if (o.bias != null) light.shadow.bias = o.bias;
+          if (o.normalBias != null) light.shadow.normalBias = o.normalBias;
+          if (light.shadow.map) { light.shadow.map.dispose(); light.shadow.map = null; }
+          if (root) {
+            root.traverse((node) => {
+              if (!node.isMesh) return;
+              const mats = Array.isArray(node.material) ? node.material : [node.material];
+              mats.forEach((m) => {
+                if (o.polygonOffset != null) {
+                  m.polygonOffset = !!o.polygonOffset;
+                  m.polygonOffsetFactor = 1;
+                  m.polygonOffsetUnits = 1;
+                }
+                if (o.flatShading != null) m.flatShading = !!o.flatShading;
+                m.needsUpdate = true;
+              });
+            });
+          }
+          return true;
+        },
         clearParts: () => { setParts([]); setSelectedIds([]); },
+        selectNone: () => setSelectedIds([]),
         renderedStats: () => {
           const rootNode = partsGroupRef.current;
           if (!rootNode) return [];
