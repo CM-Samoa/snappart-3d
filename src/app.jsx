@@ -11,6 +11,24 @@
       large: { name: 'Large Format (350×320)', w: 350, d: 320, h: 325 }
     };
 
+    // three.js gives a directional light a shadow camera that is only 10 units
+    // wide, and this scene is measured in millimeters. Size it to the build volume
+    // so shadows cover the whole plate, and add a depth bias and a normal bias so
+    // flat faces do not shadow themselves in stripes (shadow acne).
+    const fitShadowToBed = (light, bed) => {
+      const reach = Math.hypot(bed.w / 2, bed.d / 2, bed.h) + 20;
+      const shadow = light.shadow;
+      shadow.camera.left = -reach;
+      shadow.camera.right = reach;
+      shadow.camera.top = reach;
+      shadow.camera.bottom = -reach;
+      shadow.camera.near = 1;
+      shadow.camera.far = light.position.length() + reach + 20;
+      shadow.camera.updateProjectionMatrix();
+      shadow.bias = -0.0005;
+      shadow.normalBias = 0.5;
+    };
+
     const APP_THEMES = {
       slate: {
         label: 'Dark Slate',
@@ -442,6 +460,7 @@
       const fileInputRef = useRef(null);
       const aiImageInputRef = useRef(null);
       const importBytesRef = useRef(async () => null);
+      const keyLightRef = useRef(null);
       const sceneRef = useRef(null);
       const cameraRef = useRef(null);
       const rendererRef = useRef(null);
@@ -1040,6 +1059,8 @@
         keyLight.castShadow = true;
         keyLight.shadow.mapSize.width = 2048;
         keyLight.shadow.mapSize.height = 2048;
+        fitShadowToBed(keyLight, PRINTER_BEDS[bedKey] || PRINTER_BEDS.std);
+        keyLightRef.current = keyLight;
         scene.add(keyLight);
 
         const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.35);
@@ -1096,6 +1117,7 @@
 
         return () => {
           cancelAnimationFrame(animId);
+          keyLightRef.current = null;
           window.removeEventListener('resize', handleResize);
           resizeObserver.disconnect();
           scene.traverse((node) => {
@@ -1128,6 +1150,7 @@
         }
 
         const bed = PRINTER_BEDS[bedKey];
+        if (keyLightRef.current) fitShadowToBed(keyLightRef.current, bed);
         const tCfg = APP_THEMES[theme] || APP_THEMES.slate;
         const plate = new THREE.Mesh(
           new THREE.BoxGeometry(bed.w, 3, bed.d),
