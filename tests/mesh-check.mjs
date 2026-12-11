@@ -626,6 +626,52 @@ function load3mf(name) {
   if (!/needs about/.test(F.lengthHelper({ id: 'M6', thickness: 5, thread: true, threadDepth: 5 }).text)) throw new Error('shallow thread not flagged');
 }
 
+// ---- Indent on any face ------------------------------------------------------
+{
+  const base = part({ w: 40, h: 30, d: 50 });
+  const plainVol = stats(api.buildLocal(base)).volume;
+  const pocket = { shape: 'rect', profile: 'straight', w: 10, d: 12, depth: 4, edgeRadius: 0 };
+  // Top, front wall (+Z), side wall (+X), and a slid position on the front wall.
+  const cases = [
+    { name: 'top', origin: [0, 30, 0], normal: [0, 1, 0], inside: [0, 28, 0], solid: [0, 24, 0] },
+    { name: 'front wall', origin: [0, 15, 25], normal: [0, 0, 1], inside: [0, 15, 23], solid: [0, 15, 19] },
+    { name: 'side wall', origin: [20, 15, 0], normal: [1, 0, 0], inside: [18, 15, 0], solid: [14, 15, 0] },
+    { name: 'wall, slid up', origin: [5, 24, 25], normal: [0, 0, 1], inside: [5, 24, 23], solid: [5, 24, 19] },
+  ];
+  cases.forEach((c) => {
+    const local = api.buildLocal(Object.assign({}, base, { indents: [Object.assign({}, pocket, { origin: c.origin, normal: c.normal })] }));
+    const removed = plainVol - stats(local).volume;
+    if (Math.abs(removed - 10 * 12 * 4) > 10 * 12 * 4 * 0.03) throw new Error(c.name + ' pocket removed ' + removed + ' expected 480');
+    if (inside(local, c.inside)) throw new Error(c.name + ' pocket is not hollow where it should be');
+    if (!inside(local, c.solid)) throw new Error(c.name + ' pocket is too deep');
+  });
+  // Sliding the pocket along a wall changes the result (this is what the Y slider does).
+  const low = api.buildLocal(Object.assign({}, base, { indents: [Object.assign({}, pocket, { origin: [0, 8, 25], normal: [0, 0, 1] })] }));
+  const high = api.buildLocal(Object.assign({}, base, { indents: [Object.assign({}, pocket, { origin: [0, 22, 25], normal: [0, 0, 1] })] }));
+  if (inside(low, [0, 8, 23]) || !inside(low, [0, 22, 23])) throw new Error('low pocket misplaced');
+  if (inside(high, [0, 22, 23]) || !inside(high, [0, 8, 23])) throw new Error('high pocket misplaced');
+  // Every size slider changes the removed volume.
+  const vol = (over) => stats(api.buildLocal(Object.assign({}, base, { indents: [Object.assign({}, pocket, { origin: [0, 15, 25], normal: [0, 0, 1] }, over)] }))).volume;
+  const ref = vol({});
+  [{ w: 16 }, { d: 20 }, { depth: 8 }].forEach((o) => { if (Math.abs(vol(o) - ref) < 20) throw new Error('slider ' + JSON.stringify(o) + ' changed nothing'); });
+  // Legacy top pockets (offsetX, offsetZ) still work.
+  const old = api.buildLocal(Object.assign({}, base, { indents: [{ shape: 'rect', profile: 'straight', w: 10, d: 12, depth: 4, edgeRadius: 0, offsetX: 8, offsetZ: 0 }] }));
+  if (inside(old, [8, 28, 0]) || !inside(old, [-8, 28, 0])) throw new Error('legacy pocket moved');
+}
+
+// Every pocket shape and wall profile builds, on the top face and on a wall, and removes some volume.
+{
+  const base = part({ w: 40, h: 30, d: 50 });
+  const plainVol = stats(api.buildLocal(base)).volume;
+  ['rect', 'pill', 'circle'].forEach((shape) => ['chamfer', 'rounded', 'straight'].forEach((profile) => {
+    [{ origin: [0, 30, 0], normal: [0, 1, 0] }, { origin: [0, 15, 25], normal: [0, 0, 1] }, { offsetX: 3, offsetZ: 2 }].forEach((where) => {
+      const built = api.buildLocal(Object.assign({}, base, { indents: [Object.assign({ shape, profile, w: 20, d: 14, depth: 5, edgeRadius: 2 }, where)] }));
+      if (!built) throw new Error('pocket failed to build: ' + shape + ' ' + profile + ' ' + JSON.stringify(where) + ' ' + globalThis.SnapPartMeshError);
+      if (!(plainVol - stats(built).volume > 100)) throw new Error('pocket removed nothing: ' + shape + ' ' + profile);
+    });
+  }));
+}
+
 console.log('mesh checks passed', {
   box: boxStats.tris,
   hole: holeStats.tris,

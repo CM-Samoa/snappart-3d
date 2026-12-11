@@ -110,6 +110,27 @@
       return { partId: part.id, origin: local.map((v) => +v.toFixed(2)), faceNormal: normal };
     }
 
+    // A group sitting on a part's face: y points out of the face, the part's own rotation applied. Anything added to
+    // frame.drill is placed in that face's coordinates.
+    function buildFaceFrame(part, origin, normal) {
+      const pivot = new THREE.Group();
+      pivot.position.set(part.x, (part.y || 0) + part.h / 2, part.z);
+      pivot.rotation.set(THREE.MathUtils.degToRad(part.rx || 0), THREE.MathUtils.degToRad(part.ry || 0), THREE.MathUtils.degToRad(part.rz || 0), 'XYZ');
+      const inner = new THREE.Group();
+      inner.position.set(0, -part.h / 2, 0);
+      pivot.add(inner);
+      const y = new THREE.Vector3(normal[0], normal[1], normal[2]).normalize();
+      const helper = Math.abs(y.y) > 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+      const x = new THREE.Vector3().crossVectors(y, helper).normalize();
+      const z = new THREE.Vector3().crossVectors(x, y);
+      const drill = new THREE.Group();
+      drill.matrixAutoUpdate = false;
+      drill.matrix.makeBasis(x, y, z);
+      drill.matrix.setPosition(new THREE.Vector3(origin[0], origin[1], origin[2]));
+      inner.add(drill);
+      return { group: pivot, drill };
+    }
+
     // Live preview of the hole in the 3D view: bore, thread, head recess and nut pocket, placed on the part.
     function buildHolePreview(hp, part, origin, dir, line) {
       const pivot = new THREE.Group();
@@ -520,9 +541,9 @@
         d: 22,
         depth: 4.0,
         edgeRadius: 2.0,
-        offsetX: 0,
-        offsetZ: 0,
-        offsetY: 0
+        partId: null,
+        origin: null,
+        faceNormal: [0, 1, 0]
       });
 
       // Round / Bevel Tool
@@ -1714,7 +1735,7 @@
           }
 
           if (!usedSolid) (part.indents || []).forEach(ind => {
-            group.add(buildIndentPocketVisual(ind, part, false));
+            if (!ind.origin) group.add(buildIndentPocketVisual(ind, part, false));
           });
 
           if (!usedSolid) part.features.forEach(feat => {
@@ -1962,61 +1983,32 @@
           built.handles.forEach((h) => gizmoHandlesRef.current.push(h));
         }
 
-        // 3B. INDENT / POCKET DIP TOOL: Live Pocket Preview + Widen, Lengthen & Deepen Handles
+        // 3B. INDENT / POCKET DIP TOOL: live pocket preview on whichever face was picked, with widen, lengthen, deepen and move handles
         if (activeTool === 'indent') {
-          const previewGroup = buildIndentPocketVisual(indentParams, target, true);
-          previewGroup.position.x += target.x;
-          previewGroup.position.y = baseY;
-          previewGroup.position.z += target.z;
-          gizmoGroup.add(previewGroup);
-
-          const iw = Math.min(target.w - 3, Math.max(4, indentParams.w));
-          const id = Math.min(target.d - 3, Math.max(4, indentParams.d));
-          const depth = Math.min(target.h - 1.2, Math.max(0.8, indentParams.depth));
-          const cx = target.x + Math.max(-target.w / 2 + iw / 2 + 1, Math.min(target.w / 2 - iw / 2 - 1, indentParams.offsetX));
-          const cz = target.z + Math.max(-target.d / 2 + id / 2 + 1, Math.min(target.d / 2 - id / 2 - 1, indentParams.offsetZ));
-          const yTop = baseY + target.h;
-
-          // Center Move Handle
-          const centerKnob = new THREE.Mesh(
-            new THREE.SphereGeometry(3.4, 16, 16),
-            new THREE.MeshBasicMaterial({ color: 0xf97316 })
-          );
-          centerKnob.position.set(cx, yTop - depth + 1.5, cz);
-          centerKnob.userData = { handleType: 'indentMove' };
-          gizmoGroup.add(centerKnob);
-          gizmoHandlesRef.current.push(centerKnob);
-
-          // Widen (X) Handle on Right Rim
-          const widenKnob = new THREE.Mesh(
-            new THREE.BoxGeometry(3.2, 3.2, 6.5),
-            new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
-          );
-          widenKnob.position.set(cx + iw / 2, yTop + 1.2, cz);
-          widenKnob.userData = { handleType: 'indentWiden' };
-          gizmoGroup.add(widenKnob);
-          gizmoHandlesRef.current.push(widenKnob);
-
-          // Lengthen (Z) Handle on Front Rim
-          const lengthKnob = new THREE.Mesh(
-            new THREE.BoxGeometry(6.5, 3.2, 3.2),
-            new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
-          );
-          lengthKnob.position.set(cx, yTop + 1.2, cz + id / 2);
-          lengthKnob.userData = { handleType: 'indentLengthen' };
-          gizmoGroup.add(lengthKnob);
-          gizmoHandlesRef.current.push(lengthKnob);
-
-          // Deepen (Y) Downward Cone Handle
-          const depthKnob = new THREE.Mesh(
-            new THREE.ConeGeometry(3.6, 8, 16),
-            new THREE.MeshBasicMaterial({ color: 0xfb7185 })
-          );
-          depthKnob.rotation.x = Math.PI;
-          depthKnob.position.set(cx, yTop + 6, cz);
-          depthKnob.userData = { handleType: 'indentDeepen' };
-          gizmoGroup.add(depthKnob);
-          gizmoHandlesRef.current.push(depthKnob);
+          const ip = indentParams.partId === target.id && indentParams.origin ? indentParams : { ...indentParams, origin: [0, target.h, 0], faceNormal: [0, 1, 0] };
+          const frame = buildFaceFrame(target, ip.origin, ip.faceNormal);
+          const iw = Math.max(4, ip.w);
+          const id = Math.max(4, ip.d);
+          const depth = Math.max(0.8, ip.depth);
+          const fake = { w: 2000, d: 2000, h: 2000, color: target.color };
+          const previewGroup = buildIndentPocketVisual({ ...ip, w: iw, d: id, depth, offsetX: 0, offsetZ: 0 }, fake, true);
+          previewGroup.position.y = -2000;
+          frame.drill.add(previewGroup);
+          const mk = (geo, color, pos, type) => {
+            const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, depthTest: false }));
+            m.position.set(pos[0], pos[1], pos[2]);
+            m.renderOrder = 30;
+            m.userData = { handleType: type };
+            frame.drill.add(m);
+            gizmoHandlesRef.current.push(m);
+            return m;
+          };
+          mk(new THREE.SphereGeometry(3.4, 16, 16), 0xf97316, [0, -Math.min(depth, 6) + 1.5, 0], 'indentMove');
+          mk(new THREE.BoxGeometry(3.2, 6.5, 3.2), 0xfbbf24, [iw / 2, 1.2, 0], 'indentWiden');
+          mk(new THREE.BoxGeometry(3.2, 6.5, 3.2), 0xfbbf24, [0, 1.2, id / 2], 'indentLengthen');
+          const cone = mk(new THREE.ConeGeometry(3.6, 8, 16), 0xfb7185, [0, 6, 0], 'indentDeepen');
+          cone.rotation.x = Math.PI;
+          gizmoGroup.add(frame.group);
         }
 
         // 4. HOLLOW & RIB TOOL
@@ -2192,17 +2184,8 @@
               if (s.activeTool === 'indent') {
                 const target = s.parts.find(p => p.id === hitId);
                 if (target) {
-                  const pt = hits[0].point;
-                  const local = window.SnapPartMesh.worldToLocal(target, pt);
                   setSelectedIds([hitId]);
-                  setIndentParams(prev => ({
-                    ...prev,
-                    w: Math.min(prev.w, Math.max(6, target.w - 6)),
-                    d: Math.min(prev.d, Math.max(6, target.d - 6)),
-                    depth: Math.min(prev.depth, Math.max(1, target.h - 2)),
-                    offsetX: +local[0].toFixed(1),
-                    offsetZ: +local[2].toFixed(1)
-                  }));
+                  setIndentParams(prev => ({ ...prev, ...holePickFromHit(target, hits[0]) }));
                   return;
                 }
               }
@@ -2420,27 +2403,28 @@
                 diameter: +Math.max(1.5, Math.min(maxD, prev.diameter + (dx - dy) * 0.25)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'indentMove') {
-              const maxX = Math.max(0, target.w / 2 - s.indentParams.w / 2 - 1);
-              const maxZ = Math.max(0, target.d / 2 - s.indentParams.d / 2 - 1);
-              setIndentParams(prev => ({
-                ...prev,
-                offsetX: +Math.max(-maxX, Math.min(maxX, prev.offsetX + dx * 0.35)).toFixed(1),
-                offsetZ: +Math.max(-maxZ, Math.min(maxZ, prev.offsetZ + dy * 0.35)).toFixed(1)
-              }));
+              getNDC(e.clientX, e.clientY);
+              raycaster.setFromCamera(pointer, cameraRef.current);
+              const over = raycaster.intersectObjects(partsGroupRef.current.children, true).find((h) => {
+                let o = h.object;
+                while (o && !o.userData.partId) o = o.parent;
+                return o && o.userData.partId === target.id;
+              });
+              if (over) setIndentParams(prev => ({ ...prev, ...holePickFromHit(target, over) }));
             } else if (activeHandle.handleType === 'indentWiden') {
               setIndentParams(prev => ({
                 ...prev,
-                w: +Math.max(4, Math.min(target.w - 3, prev.w + dx * 0.45)).toFixed(1)
+                w: +Math.max(4, Math.min(Math.max(target.w, target.d, target.h) - 3, prev.w + dx * 0.45)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'indentLengthen') {
               setIndentParams(prev => ({
                 ...prev,
-                d: +Math.max(4, Math.min(target.d - 3, prev.d + dy * 0.45)).toFixed(1)
+                d: +Math.max(4, Math.min(Math.max(target.w, target.d, target.h) - 3, prev.d + dy * 0.45)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'indentDeepen') {
               setIndentParams(prev => ({
                 ...prev,
-                depth: +Math.max(0.8, Math.min(target.h - 1.2, prev.depth + dy * 0.25)).toFixed(1)
+                depth: +Math.max(0.8, Math.min(Math.max(target.w, target.d, target.h) - 1.2, prev.depth + dy * 0.25)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'hollowSlide') {
               setHollowParams(prev => ({
@@ -2794,18 +2778,25 @@
 
       const applyIndentFeature = () => {
         if (!primaryPart) return;
-        pushUndo('Indent', '⌴');
-        const clampedInd = {
-          ...indentParams,
-          w: Math.min(primaryPart.w - 3, Math.max(4, indentParams.w)),
-          d: Math.min(primaryPart.d - 3, Math.max(4, indentParams.d)),
-          depth: Math.min(primaryPart.h - 1.2, Math.max(0.8, indentParams.depth))
+        const ip = indentParams;
+        const placed = ip.partId === primaryPart.id && ip.origin;
+        const biggest = Math.max(primaryPart.w, primaryPart.d, primaryPart.h);
+        const made = {
+          shape: ip.shape,
+          profile: ip.profile,
+          w: Math.min(biggest - 1, Math.max(4, ip.w)),
+          d: Math.min(biggest - 1, Math.max(4, ip.d)),
+          depth: Math.min(biggest - 1.2, Math.max(0.8, ip.depth)),
+          edgeRadius: ip.edgeRadius,
+          origin: (placed ? ip.origin : [0, primaryPart.h, 0]).map((v) => +v),
+          normal: (placed ? ip.faceNormal : [0, 1, 0]).map((v) => +(+v).toFixed(5)),
         };
+        pushUndo('Indent', '⌴');
         setParts(prev => prev.map(p => p.id === primaryPart.id ? {
           ...p,
-          indents: [...(p.indents || []), clampedInd]
+          indents: [...(p.indents || []), made]
         } : p));
-        showToast(`Applied ${clampedInd.w}×${clampedInd.d}×${clampedInd.depth} mm ${clampedInd.profile} pocket`);
+        showToast(`Applied ${made.w}×${made.d}×${made.depth} mm ${made.profile} pocket`);
       };
 
       const clearAllIndents = () => {
@@ -2870,11 +2861,20 @@
               offsetZ: axis === 'z' ? -f.offsetZ : f.offsetZ
             };
           }),
-          indents: (primaryPart.indents || []).map(ind => ({
-            ...ind,
-            offsetX: axis === 'x' ? -ind.offsetX : ind.offsetX,
-            offsetZ: axis === 'z' ? -ind.offsetZ : ind.offsetZ
-          })),
+          indents: (primaryPart.indents || []).map(ind => {
+            if (ind.origin) {
+              const flip = axis === 'x' ? 0 : axis === 'z' ? 2 : -1;
+              const origin = ind.origin.slice();
+              const normal = ind.normal.slice();
+              if (flip >= 0) { origin[flip] = -origin[flip]; normal[flip] = -normal[flip]; }
+              return { ...ind, origin, normal };
+            }
+            return {
+              ...ind,
+              offsetX: axis === 'x' ? -ind.offsetX : ind.offsetX,
+              offsetZ: axis === 'z' ? -ind.offsetZ : ind.offsetZ
+            };
+          }),
           pins: (primaryPart.pins || []).map(pin => ({ ...pin })),
           mesh: primaryPart.mesh ? {
             positions: primaryPart.mesh.positions.slice(),
@@ -3723,6 +3723,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
           const part = stateRef.current.parts[index];
           if (!part) return null;
           const r = window.SnapPartMesh.rotateXYZ(local[0], local[1] - part.h / 2, local[2], part.rx, part.ry, part.rz);
+          cameraRef.current.updateMatrixWorld(true);
           const v = new THREE.Vector3(r[0] + (part.x || 0), r[1] + (part.y || 0) + part.h / 2, r[2] + (part.z || 0)).project(cameraRef.current);
           const rect = mountRef.current.getBoundingClientRect();
           return { x: (v.x * 0.5 + 0.5) * rect.width + rect.left, y: (-v.y * 0.5 + 0.5) * rect.height + rect.top };
@@ -4810,9 +4811,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     <div className="space-y-3 pt-1">
                       <SliderWithInput
                         label="Pocket Width (X — Drag Amber Tab)"
-                        valueMm={Math.min(primaryPart.w - 3, indentParams.w)}
+                        valueMm={Math.min(Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3, indentParams.w)}
                         minMm={4}
-                        maxMm={Math.max(5, primaryPart.w - 3)}
+                        maxMm={Math.max(5, Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3)}
                         stepMm={0.5}
                         unit={unit}
                         accentClass="text-orange-300"
@@ -4820,9 +4821,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       />
                       <SliderWithInput
                         label="Pocket Length (Z — Drag Front Tab)"
-                        valueMm={Math.min(primaryPart.d - 3, indentParams.d)}
+                        valueMm={Math.min(Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3, indentParams.d)}
                         minMm={4}
-                        maxMm={Math.max(5, primaryPart.d - 3)}
+                        maxMm={Math.max(5, Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3)}
                         stepMm={0.5}
                         unit={unit}
                         accentClass="text-orange-300"
@@ -4830,9 +4831,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       />
                       <SliderWithInput
                         label="Dip Depth (Y — Drag Top Cone)"
-                        valueMm={Math.min(primaryPart.h - 1.2, indentParams.depth)}
+                        valueMm={Math.min(Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 1.2, indentParams.depth)}
                         minMm={0.8}
-                        maxMm={Math.max(1.2, primaryPart.h - 1.2)}
+                        maxMm={Math.max(1.2, Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 1.2)}
                         stepMm={0.2}
                         unit={unit}
                         accentClass="text-rose-300"
@@ -4850,35 +4851,31 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                           onChangeMm={v => setIndentParams(p => ({ ...p, edgeRadius: +v.toFixed(1) }))}
                         />
                       )}
-                      <SliderWithInput
-                        label="Position X"
-                        valueMm={indentParams.offsetX}
-                        minMm={-Math.max(0, primaryPart.w / 2 - indentParams.w / 2 - 1)}
-                        maxMm={Math.max(0, primaryPart.w / 2 - indentParams.w / 2 - 1)}
-                        unit={unit}
-                        accentClass="text-orange-300"
-                        onChangeMm={v => setIndentParams(p => ({ ...p, offsetX: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position Z"
-                        valueMm={indentParams.offsetZ}
-                        minMm={-Math.max(0, primaryPart.d / 2 - indentParams.d / 2 - 1)}
-                        maxMm={Math.max(0, primaryPart.d / 2 - indentParams.d / 2 - 1)}
-                        unit={unit}
-                        accentClass="text-orange-300"
-                        onChangeMm={v => setIndentParams(p => ({ ...p, offsetZ: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position Y"
-                        testId="indent-y"
-                        valueMm={indentParams.offsetY || 0}
-                        minMm={0}
-                        maxMm={Math.max(0, primaryPart.h - 1)}
-                        unit={unit}
-                        accentClass="text-orange-300"
-                        onChangeMm={v => setIndentParams(p => ({ ...p, offsetY: +v.toFixed(1) }))}
-                      />
                     </div>
+                    {(() => {
+                      const ip = indentParams;
+                      const placed = ip.partId === primaryPart.id && ip.origin;
+                      const origin = placed ? ip.origin : [0, primaryPart.h, 0];
+                      const n = placed ? ip.faceNormal : [0, 1, 0];
+                      const upd = (i) => (v) => setIndentParams(p => {
+                        const o = origin.slice();
+                        o[i] = +v.toFixed(2);
+                        return { ...p, partId: primaryPart.id, origin: o, faceNormal: placed ? p.faceNormal : [0, 1, 0] };
+                      });
+                      const rows = [
+                        { i: 0, label: 'Position X', testId: 'indent-x', min: -primaryPart.w / 2, max: primaryPart.w / 2 },
+                        { i: 1, label: 'Position Y (height)', testId: 'indent-y', min: 0, max: primaryPart.h },
+                        { i: 2, label: 'Position Z', testId: 'indent-z', min: -primaryPart.d / 2, max: primaryPart.d / 2 },
+                      ].filter((r) => Math.abs(n[r.i]) < 0.7);
+                      return (
+                        <div className="space-y-3">
+                          <div className="text-[11px] text-slate-500">Click any face, including a side wall, to put the pocket there. Slide the pocket across that face:</div>
+                          {rows.map((r) => (
+                            <SliderWithInput key={r.testId} label={r.label} testId={r.testId} valueMm={origin[r.i]} minMm={r.min} maxMm={r.max} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={upd(r.i)} />
+                          ))}
+                        </div>
+                      );
+                    })()}
 
                     <button onClick={applyIndentFeature} className="w-full py-2.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 font-bold shadow-lg shadow-orange-500/20">
                       Apply Indent / Pocket Dip

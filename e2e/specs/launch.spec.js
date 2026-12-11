@@ -377,8 +377,8 @@ describe('SnapPart 3D packaged app', () => {
     await shot('cut-full-span');
 
     await clickId('tool-indent');
-    const indentY = await $('[data-testid="indent-y"]');
-    await indentY.setValue('3');
+    const indentX = await $('[data-testid="indent-x"]');
+    await indentX.setValue('3');
     await shot('indent-y');
 
     await clickId('tool-stretch');

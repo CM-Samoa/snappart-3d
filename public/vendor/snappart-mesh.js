@@ -528,11 +528,71 @@
     return current;
   }
 
+  function indentCutter(ind, iw, idp, depth, er, ox, oz, surfaceY, Manifold, track) {
+      let cutter = null;
+      if (ind.shape === 'circle' || (ind.shape === 'pill' && Math.abs(iw - idp) < 0.8)) {
+        const radius = Math.min(iw, idp) / 2;
+        cutter = cylY(Manifold, track, depth + 1.2, radius, radius, surfaceY - depth / 2 + 0.5, ox, oz, 40);
+      } else if (ind.shape === 'pill') {
+        const alongX = iw >= idp;
+        const radius = (alongX ? idp : iw) / 2;
+        const span = Math.max(0.2, Math.abs(iw - idp));
+        let mid = track.keep(Manifold.cube([alongX ? span : radius * 2, depth + 1.2, alongX ? radius * 2 : span], true));
+        mid = track.keep(mid.translate([ox, surfaceY - depth / 2 + 0.5, oz]));
+        const endA = cylY(Manifold, track, depth + 1.2, radius, radius, surfaceY - depth / 2 + 0.5, ox + (alongX ? -span / 2 : 0), oz + (alongX ? 0 : -span / 2), 32);
+        const endB = cylY(Manifold, track, depth + 1.2, radius, radius, surfaceY - depth / 2 + 0.5, ox + (alongX ? span / 2 : 0), oz + (alongX ? 0 : span / 2), 32);
+        cutter = track.keep(mid.add(endA).add(endB));
+      } else if ((ind.profile === 'chamfer' || ind.profile === 'rounded') && er >= 0.2) {
+        const shrink = ind.profile === 'rounded' ? er * 0.85 : er;
+        const bw = Math.max(0.6, iw - shrink * 2);
+        const bd = Math.max(0.6, idp - shrink * 2);
+        let bottom = track.keep(Manifold.cube([bw, 0.3, bd], true));
+        bottom = track.keep(bottom.translate([ox, surfaceY - depth, oz]));
+        let top = track.keep(Manifold.cube([iw, 0.3, idp], true));
+        top = track.keep(top.translate([ox, surfaceY + 0.15, oz]));
+        if (ind.profile === 'rounded') {
+          let mid = track.keep(Manifold.cube([(bw + iw) / 2, 0.3, (bd + idp) / 2], true));
+          mid = track.keep(mid.translate([ox, surfaceY - depth * 0.45, oz]));
+          cutter = track.keep(Manifold.hull([bottom, mid, top]));
+        } else {
+          cutter = track.keep(Manifold.hull([bottom, top]));
+        }
+      } else {
+        cutter = track.keep(Manifold.cube([iw, depth + 1.2, idp], true));
+        cutter = track.keep(cutter.translate([ox, surfaceY - depth / 2 + 0.5, oz]));
+      }
+      return cutter;
+  }
+
   function applyIndents(solid, part, Manifold, track) {
     const indents = part.indents || [];
     let current = solid;
+    let baseMesh = null;
     for (let n = 0; n < indents.length; n++) {
       const ind = indents[n];
+      if (ind.origin && ind.origin.length === 3 && ind.normal) {
+        // Pocket on any face: built flat on a plane, then laid onto the face it was placed on.
+        if (!baseMesh) baseMesh = extract(solid);
+        if (!baseMesh) continue;
+        const normal = unit3(ind.normal);
+        const hits = lineHits(baseMesh.positions, baseMesh.indices, ind.origin, normal);
+        if (!hits.length) continue;
+        let surface = -Infinity;
+        let back = Infinity;
+        hits.forEach((t) => { if (t > surface) surface = t; if (t < back) back = t; });
+        const thickness = surface - back;
+        const iw = Math.max(1, ind.w || 4);
+        const idp = Math.max(1, ind.d || 4);
+        const depth = Math.min(Math.max(0.4, ind.depth || 1), Math.max(0.4, thickness - 0.4));
+        const er = Math.max(0, Math.min(ind.edgeRadius || 0, iw * 0.45, idp * 0.45, depth * 0.8));
+        const cutter = indentCutter(ind, iw, idp, depth, er, 0, 0, 0, Manifold, track);
+        if (!cutter || cutter.isEmpty()) continue;
+        const entry = [ind.origin[0] + normal[0] * surface, ind.origin[1] + normal[1] * surface, ind.origin[2] + normal[2] * surface];
+        const placed = track.keep(cutter.transform(faceMatrix(entry, normal)));
+        const next = track.keep(current.subtract(placed));
+        if (!next.isEmpty()) current = next;
+        continue;
+      }
       const iw = Math.min(part.w - 1, Math.max(1, ind.w || 4));
       const idp = Math.min(part.d - 1, Math.max(1, ind.d || 4));
       const depth = Math.min(part.h - 0.4, Math.max(0.4, ind.depth || 1));
@@ -541,44 +601,22 @@
       const ox = Math.max(-maxX, Math.min(maxX, ind.offsetX || 0));
       const oz = Math.max(-maxZ, Math.min(maxZ, ind.offsetZ || 0));
       const er = Math.max(0, Math.min(ind.edgeRadius || 0, iw * 0.45, idp * 0.45, depth * 0.8));
-      let cutter = null;
-      if (ind.shape === 'circle' || (ind.shape === 'pill' && Math.abs(iw - idp) < 0.8)) {
-        const radius = Math.min(iw, idp) / 2;
-        cutter = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox, oz, 40);
-      } else if (ind.shape === 'pill') {
-        const alongX = iw >= idp;
-        const radius = (alongX ? idp : iw) / 2;
-        const span = Math.max(0.2, Math.abs(iw - idp));
-        let mid = track.keep(Manifold.cube([alongX ? span : radius * 2, depth + 1.2, alongX ? radius * 2 : span], true));
-        mid = track.keep(mid.translate([ox, part.h - depth / 2 + 0.5, oz]));
-        const endA = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox + (alongX ? -span / 2 : 0), oz + (alongX ? 0 : -span / 2), 32);
-        const endB = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox + (alongX ? span / 2 : 0), oz + (alongX ? 0 : span / 2), 32);
-        cutter = track.keep(mid.add(endA).add(endB));
-      } else if ((ind.profile === 'chamfer' || ind.profile === 'rounded') && er >= 0.2) {
-        const shrink = ind.profile === 'rounded' ? er * 0.85 : er;
-        const bw = Math.max(0.6, iw - shrink * 2);
-        const bd = Math.max(0.6, idp - shrink * 2);
-        let bottom = track.keep(Manifold.cube([bw, 0.3, bd], true));
-        bottom = track.keep(bottom.translate([ox, part.h - depth, oz]));
-        let top = track.keep(Manifold.cube([iw, 0.3, idp], true));
-        top = track.keep(top.translate([ox, part.h + 0.15, oz]));
-        if (ind.profile === 'rounded') {
-          let mid = track.keep(Manifold.cube([(bw + iw) / 2, 0.3, (bd + idp) / 2], true));
-          mid = track.keep(mid.translate([ox, part.h - depth * 0.45, oz]));
-          cutter = track.keep(Manifold.hull([bottom, mid, top]));
-        } else {
-          cutter = track.keep(Manifold.hull([bottom, top]));
-        }
-      } else {
-        cutter = track.keep(Manifold.cube([iw, depth + 1.2, idp], true));
-        cutter = track.keep(cutter.translate([ox, part.h - depth / 2 + 0.5, oz]));
-      }
+      const cutter = indentCutter(ind, iw, idp, depth, er, ox, oz, part.h, Manifold, track);
       if (cutter && !cutter.isEmpty()) {
         const next = track.keep(current.subtract(cutter));
         if (!next.isEmpty()) current = next;
       }
     }
     return current;
+  }
+
+  // Maps a flat pocket (y is the way out of the part, x and z lie in the face) onto a face with the given outward normal.
+  function faceMatrix(entry, normal) {
+    const y = unit3(normal);
+    const helper = Math.abs(y[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+    const x = unit3(cross3(y, helper));
+    const z = cross3(x, y);
+    return [x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, entry[0], entry[1], entry[2], 1];
   }
 
   // ---- Holes along any axis -------------------------------------------------

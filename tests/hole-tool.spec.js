@@ -74,3 +74,22 @@ test('clicking a vertical wall aims the hole into that wall', async ({ page }) =
   const list = await features(page);
   expect(Math.abs(list[1].dir[1])).toBe(1);
 });
+
+test('indent tool: a click on a vertical wall puts the pocket there and the position sliders move it', async ({ page }) => {
+  await boot(page);
+  await page.getByTestId('tool-indent').click();
+  await page.evaluate(() => window.SnapPartApp.setCameraAngles({ phi: 1.2, theta: 0 }));
+  const at = await page.evaluate(() => window.SnapPartApp.screenPointOfPart(0, [0, 15, 24]));
+  await page.mouse.click(at.x, at.y);
+  await expect(page.getByTestId('indent-y')).toBeVisible();
+  await expect(page.getByTestId('indent-x')).toBeVisible();
+  await expect(page.getByTestId('indent-z')).toHaveCount(0);
+  await page.getByTestId('indent-y').fill('9');
+  await page.getByTestId('indent-y').press('Enter');
+  await page.getByRole('button', { name: 'Apply Indent / Pocket Dip' }).click();
+  const [ind] = await page.evaluate(() => window.SnapPartApp.getParts()[0].indents);
+  expect(ind.normal[2]).toBeGreaterThan(0.9);
+  expect(ind.origin[1]).toBeCloseTo(9, 0);
+  const tris = await page.evaluate(() => window.SnapPartApp.renderedStats().reduce((s, i) => s + i.triangles, 0));
+  expect(tris).toBeGreaterThan(12);
+});
