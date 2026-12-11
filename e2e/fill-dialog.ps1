@@ -125,38 +125,4 @@ if ($nativeOk -eq [IntPtr]::Zero) {
 }
 [SnapDialogWin]::ClickHwnd($nativeOk)
 Write-Output "dialog-$Kind $FilePath box=$written button=Button"
-$ok = $null
-$labels = @()
-foreach ($typeName in @('Button', 'SplitButton')) {
-  $buttons = $dialog.FindAll(
-    [System.Windows.Automation.TreeScope]::Descendants,
-    (New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-      [System.Windows.Automation.ControlType]::$typeName))
-  )
-  foreach ($item in $buttons) {
-    $label = ($item.Current.Name -replace '&', '').Trim()
-    if ($label) { $labels += $label }
-    if (-not $ok -and $label -eq $buttonName) { $ok = $item }
-  }
-}
-if (-not $ok) { throw "The $buttonName button was not found. File name box reads '$written'. Buttons: $($labels -join ', ')" }
-$clicked = $false
-try {
-  $invoke = $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-  $invoke.Invoke()
-  $clicked = $true
-} catch { $clicked = $false }
-if (-not $clicked) {
-  try {
-    $access = $ok.GetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern)
-    $access.DoDefaultAction()
-    $clicked = $true
-  } catch { $clicked = $false }
-}
-if (-not $clicked) {
-  $hwnd = [IntPtr]$ok.Current.NativeWindowHandle
-  if ($hwnd -eq [IntPtr]::Zero) { throw "Could not press $buttonName. File name box reads '$written'." }
-  [SnapDialogWin]::ClickHwnd($hwnd)
-}
-Write-Output ("dialog-$Kind $FilePath box=$written button=" + $ok.Current.Name)
+exit 0
