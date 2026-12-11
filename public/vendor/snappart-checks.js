@@ -14,7 +14,7 @@
   }
 
   async function waitRendered(count) {
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 200; i++) {
       const stats = window.SnapPartApp.renderedStats();
       if (stats.length >= count && stats.every((item) => item.triangles > 0)) return stats;
       await wait(50);

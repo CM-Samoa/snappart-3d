@@ -225,8 +225,14 @@ jobs:
           echo "$info"
           echo "$info" | grep -q x86_64
           echo "$info" | grep -q arm64
+          # Launch a normal copy. Executing the binary straight from the
+          # mounted image left the window with nothing drawn.
+          local_app="$RUNNER_TEMP/SnapPart 3D.app"
+          rm -rf "$local_app"
+          cp -R "$app" "$local_app"
+          xattr -dr com.apple.quarantine "$local_app" || true
           trap 'hdiutil detach "$mount" || true' EXIT
-          SNAPPART_APP="$app" bash tests/packaged-macos.sh
+          SNAPPART_APP="$local_app" bash tests/packaged-macos.sh
       - name: Upload the smoke screenshots
         if: always()
         uses: actions/upload-artifact@v4
