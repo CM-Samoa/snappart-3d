@@ -212,7 +212,15 @@ describe('SnapPart 3D packaged app', () => {
     const dialog = armDialog('Open', path.join(fixtureDir, 'cylinder-binary.stl'));
     await clickId('import-file');
     await waitExit(dialog);
-    await waitCount(6);
+    try {
+      await waitCount(6);
+    } catch (err) {
+      const info = await browser.execute(() => ({
+        toast: document.documentElement.dataset.lastToast || '',
+        names: window.SnapPartApp.getParts().map((part) => part.name),
+      }));
+      throw new Error('import did not add a part. toast=' + info.toast + ' parts=' + info.names.join(', '));
+    }
     const imported = await browser.execute(() => {
       const parts = window.SnapPartApp.getParts();
       const mesh = parts[parts.length - 1];
