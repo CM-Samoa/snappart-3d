@@ -24,12 +24,31 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (req.method === 'POST' && url.split('?')[0] === '/api/chat') {
+      // Behaves like a slow local model: it reasons for a moment, then writes the answer a piece at a time.
+      let wantsStream = false;
+      try { wantsStream = JSON.parse(Buffer.concat(chunks).toString('utf8')).stream === true; } catch (err) { wantsStream = false; }
+      const answer = JSON.stringify({ summary: 'Width set to 55 mm', w: 55 });
+      if (!wantsStream) {
+        res.writeHead(200);
+        res.end(JSON.stringify({ model: 'gemma4:12b', done: true, message: { role: 'assistant', content: answer } }));
+        return;
+      }
+      res.setHeader('Content-Type', 'application/x-ndjson');
       res.writeHead(200);
-      res.end(JSON.stringify({
-        model: 'gemma4:12b',
-        done: true,
-        message: { role: 'assistant', content: JSON.stringify({ summary: 'Width set to 55 mm', w: 55 }) },
-      }));
+      const pieces = [
+        { message: { role: 'assistant', content: '', thinking: 'Working out the width' } },
+        { message: { role: 'assistant', content: '', thinking: ' of the part.' } },
+        { message: { role: 'assistant', content: answer.slice(0, 12) } },
+        { message: { role: 'assistant', content: answer.slice(12) } },
+        { message: { role: 'assistant', content: '' }, done: true },
+      ];
+      let at = 0;
+      const next = () => {
+        if (at >= pieces.length) { res.end(); return; }
+        res.write(JSON.stringify(pieces[at++]) + '\n');
+        setTimeout(next, 250);
+      };
+      next();
       return;
     }
     res.writeHead(404);

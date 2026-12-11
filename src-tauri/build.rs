@@ -7,6 +7,7 @@ fn main() {
                 "key_clear",
                 "boot_report",
                 "http_request",
+                "http_stream",
                 "packaged_test_config",
                 "pick_export_path",
                 "write_export",

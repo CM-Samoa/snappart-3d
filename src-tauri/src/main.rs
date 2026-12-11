@@ -104,6 +104,25 @@ struct HttpReply {
     status: u16,
     text: String,
     error: String,
+    // "refused" when the connection could not be made, "timeout" when the server was reached but did not
+    // finish in time, "other" for anything else, empty when there was no transport error.
+    kind: String,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct StreamMsg {
+    chunk: String,
+    done: bool,
+}
+
+fn http_error_kind(err: &reqwest::Error) -> String {
+    if err.is_connect() {
+        "refused".to_string()
+    } else if err.is_timeout() {
+        "timeout".to_string()
+    } else {
+        "other".to_string()
+    }
 }
 
 fn http_error_text(err: &reqwest::Error) -> String {
@@ -131,6 +150,7 @@ async fn http_request(
     url: String,
     headers: std::collections::HashMap<String, String>,
     body: Option<String>,
+    timeout_secs: Option<u64>,
 ) -> Result<HttpReply, String> {
     let parsed = reqwest::Url::parse(&url).map_err(|_| "That URL is not valid.".to_string())?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -144,7 +164,7 @@ async fn http_request(
     };
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(8))
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(timeout_secs.unwrap_or(60).clamp(5, 3600)))
         .build()
         .map_err(|err| http_error_text(&err))?;
     let mut request = client.request(verb, parsed);
@@ -170,6 +190,7 @@ async fn http_request(
                 status,
                 text: clipped,
                 error: String::new(),
+                kind: String::new(),
             })
         }
         Err(err) => Ok(HttpReply {
@@ -177,8 +198,103 @@ async fn http_request(
             status: 0,
             text: String::new(),
             error: http_error_text(&err),
+            kind: http_error_kind(&err),
         }),
     }
+}
+
+// Same request, but the body is handed to the page as it arrives, so a slow local model shows
+// progress instead of one long silence. The time limit is the whole response, set by the caller.
+#[tauri::command]
+async fn http_stream(
+    method: String,
+    url: String,
+    headers: std::collections::HashMap<String, String>,
+    body: Option<String>,
+    timeout_secs: Option<u64>,
+    on_chunk: tauri::ipc::Channel<StreamMsg>,
+) -> Result<HttpReply, String> {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "That URL is not valid.".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Only http and https URLs are allowed.".to_string());
+    }
+    let verb = match method.to_ascii_uppercase().as_str() {
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => reqwest::Method::GET,
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(timeout_secs.unwrap_or(600).clamp(30, 3600)))
+        .build()
+        .map_err(|err| http_error_text(&err))?;
+    let mut request = client.request(verb, parsed);
+    for (name, value) in headers {
+        if name.is_empty() || name.len() > 80 || value.len() > 8192 {
+            continue;
+        }
+        request = request.header(name, value);
+    }
+    if let Some(payload) = body {
+        request = request.body(payload);
+    }
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(err) => {
+            let _ = on_chunk.send(StreamMsg { chunk: String::new(), done: true });
+            return Ok(HttpReply {
+                ok: false,
+                status: 0,
+                text: String::new(),
+                error: http_error_text(&err),
+                kind: http_error_kind(&err),
+            });
+        }
+    };
+    let status = response.status().as_u16();
+    let success = (200..300).contains(&status);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut error_body = String::new();
+    let mut failure = String::new();
+    let mut kind = String::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                if !success {
+                    if error_body.len() < 20_000 {
+                        error_body.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    continue;
+                }
+                pending.extend_from_slice(&bytes);
+                // Never cut a multi-byte character in half between two chunks.
+                let valid = match std::str::from_utf8(&pending) {
+                    Ok(text) => text.len(),
+                    Err(err) => err.valid_up_to(),
+                };
+                if valid > 0 {
+                    let text = String::from_utf8_lossy(&pending[..valid]).to_string();
+                    pending.drain(..valid);
+                    let _ = on_chunk.send(StreamMsg { chunk: text, done: false });
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                failure = http_error_text(&err);
+                kind = http_error_kind(&err);
+                break;
+            }
+        }
+    }
+    let _ = on_chunk.send(StreamMsg { chunk: String::new(), done: true });
+    Ok(HttpReply {
+        ok: success && failure.is_empty(),
+        status,
+        text: error_body,
+        error: failure,
+        kind,
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -331,6 +447,7 @@ fn main() {
             key_clear,
             boot_report,
             http_request,
+            http_stream,
             packaged_test_config,
             pick_export_path,
             write_export

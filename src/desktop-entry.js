@@ -1,6 +1,6 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { readFile } from '@tauri-apps/plugin-fs';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, Channel } from '@tauri-apps/api/core';
 
 function isTauri() {
   return typeof globalThis !== 'undefined' && !!globalThis.__TAURI_INTERNALS__;
@@ -26,7 +26,43 @@ async function browserHttp(url, opts) {
     return { ok: res.ok, status: res.status, text };
   } catch (err) {
     const aborted = err && (err.name === 'AbortError' || err.name === 'TimeoutError');
-    return { ok: false, status: 0, text: '', error: aborted ? 'timeout' : 'network' };
+    return { ok: false, status: 0, text: '', error: aborted ? 'timeout' : 'network', kind: aborted ? 'timeout' : 'refused' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Reads the body as it arrives and hands each piece to onChunk.
+async function browserStream(url, opts, onChunk) {
+  const timeoutMs = opts.timeoutMs || 600000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: opts.method || 'GET',
+      headers: opts.headers || {},
+      body: opts.body,
+      signal: controller.signal,
+    });
+    if (!res.ok || !res.body || !res.body.getReader) {
+      const text = await res.text();
+      if (res.ok && text) onChunk(text);
+      return { ok: res.ok, status: res.status, text: res.ok ? '' : text };
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+      const piece = await reader.read();
+      if (piece.done) break;
+      const text = decoder.decode(piece.value, { stream: true });
+      if (text) onChunk(text);
+    }
+    const rest = decoder.decode();
+    if (rest) onChunk(rest);
+    return { ok: true, status: res.status, text: '' };
+  } catch (err) {
+    const aborted = err && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    return { ok: false, status: 0, text: '', error: aborted ? 'timeout' : 'network', kind: aborted ? 'timeout' : 'refused' };
   } finally {
     clearTimeout(timer);
   }
@@ -41,17 +77,57 @@ async function http(url, opts) {
       url: String(url),
       headers: options.headers || {},
       body: options.body == null ? null : String(options.body),
+      timeoutSecs: options.timeoutMs ? Math.ceil(options.timeoutMs / 1000) : null,
     });
     return {
       ok: !!(reply && reply.ok),
       status: reply && reply.status ? reply.status : 0,
       text: reply && reply.text ? reply.text : '',
       error: reply && reply.error ? reply.error : '',
+      kind: reply && reply.kind ? reply.kind : '',
     };
   } catch (err) {
     const message = err && err.message ? String(err.message) : 'network';
     const timedOut = /timeout|timed out/i.test(message);
-    return { ok: false, status: 0, text: '', error: timedOut ? 'timeout' : message };
+    return { ok: false, status: 0, text: '', error: timedOut ? 'timeout' : message, kind: timedOut ? 'timeout' : 'other' };
+  }
+}
+
+// Like http, but the reply body is delivered to opts.onChunk piece by piece.
+async function stream(url, opts) {
+  const options = opts || {};
+  const onChunk = typeof options.onChunk === 'function' ? options.onChunk : () => {};
+  if (!isTauri()) return browserStream(url, options, onChunk);
+  try {
+    let finished;
+    const ended = new Promise((resolve) => { finished = resolve; });
+    const channel = new Channel();
+    channel.onmessage = (msg) => {
+      if (!msg) return;
+      if (msg.chunk) { try { onChunk(String(msg.chunk)); } catch (err) { /* the page's handler must not break the stream */ } }
+      if (msg.done) finished();
+    };
+    const reply = await invoke('http_stream', {
+      method: options.method || 'GET',
+      url: String(url),
+      headers: options.headers || {},
+      body: options.body == null ? null : String(options.body),
+      timeoutSecs: Math.ceil((options.timeoutMs || 600000) / 1000),
+      onChunk: channel,
+    });
+    // The last pieces can arrive just after the command returns. Wait for the end marker.
+    await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, 3000))]);
+    return {
+      ok: !!(reply && reply.ok),
+      status: reply && reply.status ? reply.status : 0,
+      text: reply && reply.text ? reply.text : '',
+      error: reply && reply.error ? reply.error : '',
+      kind: reply && reply.kind ? reply.kind : '',
+    };
+  } catch (err) {
+    const message = err && err.message ? String(err.message) : 'network';
+    const timedOut = /timeout|timed out/i.test(message);
+    return { ok: false, status: 0, text: '', error: timedOut ? 'timeout' : message, kind: timedOut ? 'timeout' : 'other' };
   }
 }
 
@@ -145,6 +221,7 @@ async function keyClear(account) {
 globalThis.SnapPartDesktop = {
   isTauri,
   http,
+  stream,
   readBytes,
   testConfig,
   saveBytes,

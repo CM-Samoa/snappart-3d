@@ -10,6 +10,7 @@
     "allow-key-clear",
     "allow-boot-report",
     "allow-http-request",
+    "allow-http-stream",
     "allow-packaged-test-config",
     "allow-pick-export-path",
     "allow-write-export",

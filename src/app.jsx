@@ -578,6 +578,13 @@
         { role: 'assistant', text: 'Select any object and tell me what to change (e.g., "make it 90mm wide", "add a 30x20x4mm chamfered pocket indent", "hollow with 2.4mm walls", "round edges 3mm", or "add an M5 hole").' }
       ]);
       const [aiBusy, setAiBusy] = useState(false);
+      // How far a running AI request is: { startedAt, phase: 'waiting' | 'thinking' | 'writing', thinkingChars, contentChars }.
+      const [aiProgress, setAiProgress] = useState(null);
+      const [aiTick, setAiTick] = useState(0);
+      // One notice instead of the same failure over and over.
+      const [aiFailNotice, setAiFailNotice] = useState(null);
+      const aiFailRef = useRef({ message: '', count: 0 });
+      const aiRunRef = useRef(0);
       const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
       const [aiKey, setAiKey] = useState('');
       const [showAiKey, setShowAiKey] = useState(false);
@@ -1235,6 +1242,45 @@
       // THREE.JS INITIALIZATION & LAPTOP TRACKPAD GESTURES
       // =========================================================================
 
+      // XYZ orientation indicator: a small overlay that follows the camera.
+      const AXIS_DEFS = [
+        { id: 'x', sign: 1, v: [1, 0, 0], color: '#ef4444', label: 'X', theta: Math.PI / 2, phi: Math.PI / 2 },
+        { id: '-x', sign: -1, v: [-1, 0, 0], color: '#ef4444', label: '-X', theta: -Math.PI / 2, phi: Math.PI / 2 },
+        { id: 'y', sign: 1, v: [0, 1, 0], color: '#22c55e', label: 'Y', theta: null, phi: 0.05 },
+        { id: '-y', sign: -1, v: [0, -1, 0], color: '#22c55e', label: '-Y', theta: null, phi: Math.PI - 0.05 },
+        { id: 'z', sign: 1, v: [0, 0, 1], color: '#3b82f6', label: 'Z', theta: 0, phi: Math.PI / 2 },
+        { id: '-z', sign: -1, v: [0, 0, -1], color: '#3b82f6', label: '-Z', theta: Math.PI, phi: Math.PI / 2 },
+      ];
+      const axisGizmoRef = useRef({});
+      const updateAxisGizmo = (cam) => {
+        const els = axisGizmoRef.current;
+        if (!cam || !els) return;
+        const e = cam.matrixWorld.elements;
+        AXIS_DEFS.forEach((def) => {
+          const el = els[def.id];
+          if (!el) return;
+          const v = def.v;
+          const sx = v[0] * e[0] + v[1] * e[1] + v[2] * e[2];
+          const sy = -(v[0] * e[4] + v[1] * e[5] + v[2] * e[6]);
+          const depth = v[0] * e[8] + v[1] * e[9] + v[2] * e[10];
+          const x = 50 + sx * 30;
+          const y = 50 + sy * 30;
+          el.line.setAttribute('x2', x.toFixed(1));
+          el.line.setAttribute('y2', y.toFixed(1));
+          el.dot.setAttribute('transform', 'translate(' + x.toFixed(1) + ' ' + y.toFixed(1) + ')');
+          el.dot.setAttribute('opacity', depth >= -0.05 ? '1' : '0.55');
+          el.dot.dataset.sx = x.toFixed(1);
+          el.dot.dataset.sy = y.toFixed(1);
+          el.dot.dataset.depth = depth.toFixed(3);
+        });
+      };
+      const snapViewToAxis = (def) => {
+        const c = camStateRef.current;
+        if (def.theta != null) c.theta = def.theta;
+        c.phi = def.phi;
+        updateCamera();
+      };
+
       const updateCamera = useCallback(() => {
         const cam = cameraRef.current;
         if (!cam) return;
@@ -1345,6 +1391,7 @@
         const animate = () => {
           animId = requestAnimationFrame(animate);
           if (!contextLost) renderer.render(scene, camera);
+          updateAxisGizmo(camera);
         };
         animate();
         const onContextLost = (event) => {
@@ -3058,6 +3105,59 @@
         return fetch(url).then(async (res) => ({ ok: res.ok, status: res.status, text: await res.text() })).catch(() => ({ ok: false, status: 0, text: '', error: 'network' }));
       };
 
+      const aiTimeoutSec = Math.max(30, Math.min(3600, Math.round(Number(aiSettings.timeoutSec) || 600)));
+      const aiStream = (url, opts) => {
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.stream) return desktop.stream(url, opts);
+        return aiHttp(url, opts);
+      };
+
+      useEffect(() => {
+        if (!aiBusy) setAiProgress(null);
+      }, [aiBusy]);
+
+      useEffect(() => {
+        if (!aiBusy) return undefined;
+        const timer = setInterval(() => setAiTick((n) => n + 1), 1000);
+        return () => clearInterval(timer);
+      }, [aiBusy]);
+
+      const aiStatusNode = () => {
+        if (!aiBusy) return null;
+        const secs = aiProgress ? Math.max(0, Math.round((Date.now() - aiProgress.startedAt) / 1000)) : 0;
+        const phase = aiProgress ? aiProgress.phase : 'waiting';
+        const text = phase === 'thinking'
+          ? `Thinking… ${aiProgress.thinkingChars} characters of reasoning so far`
+          : phase === 'writing'
+            ? 'Writing the answer…'
+            : 'Waiting for the model to start. A large model on a CPU can take a few minutes.';
+        return (
+          <div data-testid="ai-thinking" data-stamp={aiTick} className="p-2 rounded-xl bg-purple-950/50 border border-purple-500/40 text-purple-100 flex items-center gap-2">
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-purple-300 animate-pulse shrink-0" />
+            <span className="flex-1 min-w-0">{text} <span className="text-purple-300/80">({secs} s of {aiTimeoutSec} s)</span></span>
+            <button data-testid="ai-stop" type="button" onClick={stopAiWait} className="px-2 py-0.5 rounded border border-purple-400 text-[10px] shrink-0">Stop waiting</button>
+          </div>
+        );
+      };
+
+      const aiNoticeNode = () => (aiFailNotice ? (
+        <div data-testid="ai-fail-notice" className="p-2 rounded-xl bg-amber-950/60 border border-amber-500/50 text-amber-100">
+          <div className="font-semibold">AI help is not working ({aiFailNotice.count} tries failed)</div>
+          <div className="mt-0.5">{aiFailNotice.message}</div>
+          <div className="mt-1 flex gap-1.5">
+            <button type="button" onClick={connectOllama} className="px-2 py-0.5 rounded border border-amber-400 text-[10px]">Check connection</button>
+            <button type="button" onClick={() => { setAiFailNotice(null); aiFailRef.current = { message: '', count: 0 }; }} className="px-2 py-0.5 rounded border border-slate-500 text-[10px]">Dismiss</button>
+          </div>
+        </div>
+      ) : null);
+
+      const stopAiWait = () => {
+        aiRunRef.current += 1;
+        setAiBusy(false);
+        setAiProgress(null);
+        setAiLogs(prev => [...prev, { role: 'assistant', text: 'Stopped waiting. The model may still be working on it in the background.' }]);
+      };
+
       const connectOllama = async () => {
         const preset = currentPreset();
         const result = await window.SnapPartAI.listModels({
@@ -3337,6 +3437,9 @@
         }
 
         setAiBusy(true);
+        aiRunRef.current += 1;
+        const runId = aiRunRef.current;
+        setAiProgress({ startedAt: Date.now(), phase: 'waiting', thinkingChars: 0, contentChars: 0 });
         const target = primaryPart;
         const lower = prompt.toLowerCase();
         let llmOps = null;
@@ -3358,14 +3461,31 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             image: aiImage,
             desktop: !!(window.SnapPartDesktop && window.SnapPartDesktop.isTauri()),
             http: aiHttp,
+            stream: aiStream,
+            timeoutMs: aiTimeoutSec * 1000,
+            onProgress: (p) => {
+              if (aiRunRef.current !== runId) return;
+              setAiProgress(prev => ({ startedAt: prev ? prev.startedAt : Date.now(), phase: p.phase, thinkingChars: p.thinkingChars, contentChars: p.contentChars }));
+            },
           });
+          // The person pressed Stop waiting: drop the late answer.
+          if (aiRunRef.current !== runId) return;
           if (result.ok) {
             llmOps = result.ops;
             llmReply = [result.note, result.summary].filter(Boolean).join(' ');
             setOllamaStatus('connected');
+            aiFailRef.current = { message: '', count: 0 };
+            setAiFailNotice(null);
           } else {
             providerNote = result.message || 'The AI provider could not complete that request.';
             setOllamaStatus('offline');
+            const same = aiFailRef.current.message === providerNote;
+            aiFailRef.current = { message: providerNote, count: same ? aiFailRef.current.count + 1 : 1 };
+            // Three in a row: one notice that keeps the count, not the same line again each time.
+            if (aiFailRef.current.count >= 3) {
+              setAiFailNotice({ message: providerNote, count: aiFailRef.current.count });
+              providerNote = '';
+            }
           }
         }
 
@@ -3414,7 +3534,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             ...prev,
             {
               role: 'assistant',
-              text: providerNote || `Selected "${target.name}" (${target.w}×${target.d}×${target.h} mm). Try specifying a change like "make it 95mm wide", "add a 30x20x4mm pocket indent", "hollow with 2mm walls", or "add an M5 hole".`
+              text: providerNote || (aiFailRef.current.count >= 3 ? 'Still not connected, see the notice above.' : `Selected "${target.name}" (${target.w}×${target.d}×${target.h} mm). Try specifying a change like "make it 95mm wide", "add a 30x20x4mm pocket indent", "hollow with 2mm walls", or "add an M5 hole".`)
             }
           ]);
         }
@@ -3764,6 +3884,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
           const plateNode = bedGroupRef.current && bedGroupRef.current.children.find((n) => n.userData && n.userData.isBed);
           return {
             phi: c.phi,
+            theta: c.theta,
             cameraY: cameraRef.current.position.y,
             plateOpacity: plateNode ? plateNode.material.opacity : null,
           };
@@ -4042,6 +4163,21 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   </div>
                 </div>
               )}
+            </div>
+
+            {/* XYZ ORIENTATION GIZMO: follows the camera; click an axis to look along it */}
+            <div data-testid="axis-gizmo" className="absolute bottom-16 left-4 z-20 w-[100px] h-[100px] rounded-2xl glass-panel border border-slate-700/80 shadow-xl select-none" title="Click an axis to snap the view to it">
+              <svg viewBox="0 0 100 100" width="100" height="100">
+                {AXIS_DEFS.map((def) => (
+                  <line key={def.id + '-l'} ref={(n) => { axisGizmoRef.current[def.id] = Object.assign(axisGizmoRef.current[def.id] || {}, { line: n }); }} x1="50" y1="50" x2="50" y2="50" stroke={def.color} strokeWidth={def.sign > 0 ? 2.5 : 1} strokeOpacity={def.sign > 0 ? 1 : 0.45} />
+                ))}
+                {AXIS_DEFS.map((def) => (
+                  <g key={def.id + '-d'} data-testid={'axis-' + def.id} ref={(n) => { axisGizmoRef.current[def.id] = Object.assign(axisGizmoRef.current[def.id] || {}, { dot: n }); }} onClick={() => snapViewToAxis(def)} style={{ cursor: 'pointer' }} transform="translate(50 50)">
+                    <circle r={def.sign > 0 ? 9 : 6} fill={def.color} fillOpacity={def.sign > 0 ? 1 : 0.35} stroke={def.color} />
+                    {def.sign > 0 && <text textAnchor="middle" dominantBaseline="central" fontSize="10" fontWeight="700" fill="#fff" style={{ pointerEvents: 'none' }}>{def.label}</text>}
+                  </g>
+                ))}
+              </svg>
             </div>
 
             {/* BOTTOM-LEFT CAMERA + GRID + X-RAY VIEWPORT CONTROLS */}
@@ -5115,6 +5251,8 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       {m.text}
                     </div>
                   ))}
+                  {aiNoticeNode()}
+                  {aiStatusNode()}
                 </div>
                 <div className="p-2 border-t border-slate-800 flex gap-1.5 shrink-0">
                   <input
@@ -5176,6 +5314,8 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       {m.text}
                     </div>
                   ))}
+                  {aiNoticeNode()}
+                  {aiStatusNode()}
                 </div>
                 <div className="p-2 border-t border-slate-800 flex gap-1.5 shrink-0">
                   <input
@@ -5227,6 +5367,10 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   <label className="block text-slate-400">Model
                     <input data-testid="ai-model" list="ai-model-list" value={currentModel()} onChange={(e) => { const value = e.target.value; setSelectedModel(value); setAiSettings(prev => ({ ...prev, models: { ...prev.models, [preset.id]: value } })); }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
                     <datalist id="ai-model-list">{aiModelChoices.map(name => <option key={name} value={name} />)}</datalist>
+                  </label>
+                  <label className="block text-slate-400">Request timeout (seconds, 30 to 3600)
+                    <input data-testid="ai-timeout" type="number" min="30" max="3600" step="30" value={aiSettings.timeoutSec == null ? 600 : aiSettings.timeoutSec} onChange={(e) => { const v = e.target.value; setAiSettings(prev => ({ ...prev, timeoutSec: v === '' ? '' : Number(v) })); }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
+                    <span className="block mt-1 text-slate-500">How long to wait for an answer. Large models on a CPU can need several minutes. Currently {aiTimeoutSec} s.</span>
                   </label>
                   <div className="flex gap-1.5">
                     <button data-testid="ai-refresh-models" type="button" onClick={connectOllama} className="px-3 py-1.5 rounded-lg border border-purple-400 text-purple-100">Refresh models</button>

@@ -159,11 +159,15 @@
       system: 'Reply with JSON only.',
       desktop: true,
       http: window.SnapPartDesktop.http,
+      stream: window.SnapPartDesktop.stream,
+      timeoutMs: 120000,
+      onProgress: (p) => { if (p.phase && lines.indexOf('ollama-phase-' + p.phase) < 0) lines.push('ollama-phase-' + p.phase); },
     });
     const summary = chat && (chat.summary || '');
     const width = chat && chat.ops && chat.ops.w;
-    const ok = !!(chat && chat.ok && width === 55);
-    const line = (ok ? 'ollama-ok ' : 'ollama-fail ') + 'models=' + listed.models.join(',') + ' reply=' + summary + ' w=' + width;
+    const streamed = lines.indexOf('ollama-phase-thinking') >= 0 && lines.indexOf('ollama-phase-writing') >= 0;
+    const ok = !!(chat && chat.ok && width === 55 && streamed);
+    const line = (ok ? 'ollama-ok ' : 'ollama-fail ') + 'models=' + listed.models.join(',') + ' reply=' + summary + ' w=' + width + ' streamed=' + streamed;
     lines.push(line);
     report(ok ? 'check' : 'error', line);
     await wait(900);
