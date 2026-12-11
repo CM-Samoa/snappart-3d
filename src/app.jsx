@@ -312,6 +312,7 @@
         w: 320,
         h: 330
       });
+      const inspectorLayoutRef = useRef(null);
       const panelDragRef = useRef(null);
       const panelResizeRef = useRef(null);
 
@@ -360,6 +361,8 @@
       const [dropActive, setDropActive] = useState(false);
       // 'ok', 'unavailable' (WebGL could not start) or 'lost' (the GPU reset the context).
       const [glStatus, setGlStatus] = useState('ok');
+      // In the stacked dock: show both sections, or give one of them the whole column.
+      const [dockView, setDockView] = useState('both');
       const [snapHud, setSnapHud] = useState(null);
       const [showExportModal, setShowExportModal] = useState(false);
 
@@ -656,33 +659,78 @@
       // MOVABLE, RESIZABLE & EDGE-AUTO-SIZING TOOL PANEL ENGINE
       // =========================================================================
 
+      inspectorLayoutRef.current = inspectorLayout;
+      const PANEL_TOUCH = { touchAction: 'none' };
+      const DRAG_THRESHOLD = 5;
+
+      // Keep the pointer stream on the grabbed element, so a drag that leaves the
+      // window, or a touch that the system takes over, still ends cleanly.
+      const capturePointer = (e) => {
+        try {
+          if (e.currentTarget && e.currentTarget.setPointerCapture && e.pointerId != null) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }
+        } catch (err) { /* synthetic events have no active pointer */ }
+      };
+
+      // The real on-screen box of a panel. The stored x, y and width of a docked
+      // panel are stale (it sits in the layout, not at those numbers), so drags and
+      // undocking start from where the panel actually is.
+      const panelRect = (key) => {
+        const node = key === 'inspector' ? document.querySelector('[data-testid="dock"]') : null;
+        return node ? node.getBoundingClientRect() : null;
+      };
+
       const startPanelDrag = (e, targetKey, currentX, currentY, widthPx = 360) => {
+        if (e.button != null && e.button > 0) return;
         if (e.target.closest('button') || e.target.closest('input') || e.target.closest('select')) return;
         e.preventDefault();
         e.stopPropagation();
+        capturePointer(e);
+        const rect = panelRect(targetKey);
         panelDragRef.current = {
           targetKey,
           startMouseX: e.clientX,
           startMouseY: e.clientY,
-          origX: currentX,
-          origY: currentY,
-          widthPx
+          origX: rect ? rect.left : currentX,
+          origY: rect ? rect.top : currentY,
+          origW: rect ? rect.width : widthPx,
+          origH: rect ? rect.height : 0,
+          widthPx: rect ? rect.width : widthPx,
+          moved: false
         };
       };
 
       const startPanelResize = (e, targetKey, direction, currentLayout) => {
+        if (e.button != null && e.button > 0) return;
         e.preventDefault();
         e.stopPropagation();
+        capturePointer(e);
+        const rect = panelRect(targetKey);
         panelResizeRef.current = {
           targetKey,
           direction,
           startMouseX: e.clientX,
           startMouseY: e.clientY,
-          origX: currentLayout.x,
-          origY: currentLayout.y,
-          origW: currentLayout.w,
-          origH: currentLayout.h
+          origX: rect ? rect.left : currentLayout.x,
+          origY: rect ? rect.top : currentLayout.y,
+          origW: rect ? rect.width : currentLayout.w,
+          origH: rect ? rect.height : currentLayout.h
         };
+      };
+
+      // Double-clicking the header floats or docks the panel. Floating starts from
+      // where the panel is now and is sized to stay inside the window.
+      const toggleDockFloat = () => {
+        setInspectorLayout(prev => {
+          if (prev.floating) return { ...prev, floating: false };
+          const rect = panelRect('inspector');
+          const y = Math.max(66, rect ? rect.top : prev.y);
+          const w = Math.min(rect ? rect.width : prev.w, window.innerWidth - 16);
+          const h = Math.max(220, Math.min(rect ? rect.height : prev.h, window.innerHeight - y - 12));
+          const x = Math.max(8, Math.min(window.innerWidth - w - 8, rect ? rect.left : prev.x));
+          return { ...prev, floating: true, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+        });
       };
 
       useEffect(() => {
@@ -692,28 +740,30 @@
             const dx = e.clientX - res.startMouseX;
             const dy = e.clientY - res.startMouseY;
             const minW = 280;
-            const maxW = Math.min(680, window.innerWidth - 40);
             const minH = 220;
-            const maxH = window.innerHeight - 84;
+            const rightEdge = res.origX + res.origW;
+            const docked = res.targetKey === 'inspector' && !inspectorLayoutRef.current.floating;
 
             let nextW = res.origW;
             let nextH = res.origH;
             let nextX = res.origX;
 
             if (res.direction.includes('e')) {
+              // Never grow past the right edge of the window.
+              const maxW = docked ? Math.min(680, window.innerWidth - 40) : Math.max(minW, Math.min(680, window.innerWidth - res.origX - 8));
               nextW = Math.max(minW, Math.min(maxW, res.origW + dx));
             }
             if (res.direction.includes('w')) {
-              const proposedW = Math.max(minW, Math.min(maxW, res.origW - dx));
-              nextX = Math.max(8, res.origX + (res.origW - proposedW));
-              nextW = proposedW;
+              // The right edge stays put, so the left edge and the width move together.
+              const maxW = docked
+                ? Math.min(680, window.innerWidth - 40)
+                : Math.max(minW, Math.min(680, rightEdge - 8));
+              nextW = Math.max(minW, Math.min(maxW, res.origW - dx));
+              nextX = rightEdge - nextW;
             }
             if (res.direction.includes('s')) {
+              const maxH = Math.max(minH, window.innerHeight - res.origY - 12);
               nextH = Math.max(minH, Math.min(maxH, res.origH + dy));
-            }
-
-            if (res.direction.includes('s') && res.origY + nextH > window.innerHeight - 28) {
-              nextH = window.innerHeight - res.origY - 12;
             }
 
             if (res.targetKey === 'inspector') {
@@ -738,6 +788,11 @@
           if (!drag) return;
           const dx = e.clientX - drag.startMouseX;
           const dy = e.clientY - drag.startMouseY;
+          // A click on the header must not undock or move the panel.
+          if (!drag.moved) {
+            if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+            drag.moved = true;
+          }
           const maxW = window.innerWidth - Math.min(drag.widthPx, 240);
           const maxH = window.innerHeight - 100;
           const nextX = Math.max(8, Math.min(maxW, drag.origX + dx));
@@ -745,10 +800,12 @@
 
           if (drag.targetKey === 'inspector') {
             setInspectorLayout(prev => {
+              const baseH = prev.floating ? prev.h : (drag.origH || prev.h);
               const autoH = nextY <= 84
                 ? Math.max(320, window.innerHeight - nextY - 16)
-                : Math.min(prev.h, window.innerHeight - nextY - 12);
-              return { ...prev, floating: true, x: nextX, y: nextY, h: autoH };
+                : Math.max(220, Math.min(baseH, window.innerHeight - nextY - 12));
+              const baseW = prev.floating ? prev.w : Math.min(drag.origW || prev.w, window.innerWidth - 16);
+              return { ...prev, floating: true, x: nextX, y: nextY, w: Math.round(baseW), h: autoH };
             });
           } else if (drag.targetKey === 'stackPill') {
             setStackPillPos({ x: nextX, y: nextY });
@@ -764,6 +821,12 @@
           panelResizeRef.current = null;
           const drag = panelDragRef.current;
           if (!drag) return;
+          // A cancelled pointer (touch taken over, window lost focus) just stops. A
+          // click that never moved past the threshold must not dock or snap either.
+          if (e && (e.type === 'pointercancel' || e.type === 'blur' || e.type === 'lostpointercapture') || !drag.moved) {
+            panelDragRef.current = null;
+            return;
+          }
 
           if (drag.targetKey === 'inspector') {
             setInspectorLayout(prev => {
@@ -809,27 +872,32 @@
           panelDragRef.current = null;
         };
 
+        // Keep a floating panel fully inside the window after the window changes size.
+        const fitPanel = (prev) => {
+          const w = Math.min(prev.w, Math.max(200, window.innerWidth - 16));
+          const x = Math.max(8, Math.min(window.innerWidth - w - 8, prev.x));
+          const y = Math.max(66, Math.min(Math.max(66, window.innerHeight - 160), prev.y));
+          const room = Math.max(160, window.innerHeight - y - 12);
+          const h = Math.min(prev.h, room);
+          return { ...prev, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+        };
         const onWindowResize = () => {
-          setInspectorLayout(prev => ({
-            ...prev,
-            x: prev.floating ? Math.max(8, Math.min(window.innerWidth - prev.w - 8, prev.x)) : prev.x,
-            y: prev.floating ? Math.max(66, Math.min(window.innerHeight - 160, prev.y)) : prev.y,
-            h: prev.floating ? Math.min(prev.h, window.innerHeight - prev.y - 12) : window.innerHeight - 64
-          }));
-          setAiPanelPos(prev => ({
-            ...prev,
-            x: Math.max(8, Math.min(window.innerWidth - prev.w - 8, prev.x)),
-            y: Math.max(66, Math.min(window.innerHeight - 160, prev.y)),
-            h: Math.min(prev.h, window.innerHeight - prev.y - 12)
-          }));
+          setInspectorLayout(prev => (prev.floating
+            ? fitPanel(prev)
+            : { ...prev, h: window.innerHeight - 64 }));
+          setAiPanelPos(prev => fitPanel(prev));
         };
 
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+        window.addEventListener('blur', onUp);
         window.addEventListener('resize', onWindowResize);
         return () => {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          window.removeEventListener('blur', onUp);
           window.removeEventListener('resize', onWindowResize);
         };
       }, []);
@@ -3683,7 +3751,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               className="fixed z-20 glass-panel border border-slate-700/90 rounded-2xl p-2 shadow-xl"
             >
               <div
-                onPointerDown={(e) => startPanelDrag(e, 'stackPill', stackPillPos.x, stackPillPos.y, 260)}
+                onPointerDown={(e) => startPanelDrag(e, 'stackPill', stackPillPos.x, stackPillPos.y, 260)} style={PANEL_TOUCH}
                 title="Click and drag to move this panel"
                 className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-slate-400 font-semibold px-1.5 pb-1 cursor-grab active:cursor-grabbing"
               >
@@ -3888,14 +3956,14 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             >
               <div
                 data-testid="dock-resize"
-                onPointerDown={(e) => startPanelResize(e, 'inspector', 'w', inspectorLayout)}
+                onPointerDown={(e) => startPanelResize(e, 'inspector', 'w', inspectorLayout)} style={PANEL_TOUCH}
                 title="Drag edge to resize the docked panels together"
                 className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-sky-400/50 transition z-40"
               />
 
               <div
-                onPointerDown={(e) => startPanelDrag(e, 'inspector', inspectorLayout.x, inspectorLayout.y, inspectorLayout.w)}
-                onDoubleClick={() => setInspectorLayout(prev => ({ ...prev, floating: !prev.floating }))}
+                onPointerDown={(e) => startPanelDrag(e, 'inspector', inspectorLayout.x, inspectorLayout.y, inspectorLayout.w)} style={PANEL_TOUCH}
+                onDoubleClick={toggleDockFloat}
                 data-testid="tools-header"
                 title="Drag header to move (drag to screen edge to auto-fit & dock)"
                 className="px-4 py-3 border-b border-slate-800 bg-slate-900/70 flex items-center justify-between cursor-grab active:cursor-grabbing"
@@ -3932,14 +4000,21 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 </div>
               </div>
               {panelsStacked && (
-                <div data-testid="panel-tabs" className="flex items-center gap-2 px-3 py-1 border-b border-slate-800 bg-slate-950">
-                  <span className="text-[11px] text-sky-300">Tools</span>
-                  <span className="text-[11px] text-purple-300">AI</span>
+                <div data-testid="panel-tabs" role="tablist" className="flex items-center gap-1 px-3 py-1 border-b border-slate-800 bg-slate-950">
+                  <button data-testid="dock-tab-tools" type="button" role="tab" aria-selected={dockView !== 'ai'}
+                    onClick={() => setDockView(dockView === 'tools' ? 'both' : 'tools')}
+                    className={`px-2 py-0.5 rounded text-[11px] ${dockView !== 'ai' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-white'}`}>Tools</button>
+                  <button data-testid="dock-tab-ai" type="button" role="tab" aria-selected={ollamaOpen && dockView !== 'tools'}
+                    onClick={() => {
+                      if (!ollamaOpen) { setOllamaOpen(true); setDockView('both'); return; }
+                      setDockView(dockView === 'ai' ? 'both' : 'ai');
+                    }}
+                    className={`px-2 py-0.5 rounded text-[11px] ${ollamaOpen && dockView !== 'tools' ? 'bg-purple-500/20 text-purple-300' : 'text-slate-400 hover:text-white'}`}>AI</button>
                   <button data-testid="split-panels" type="button" onClick={() => setPanelsStacked(false)} className="ml-auto text-[11px] text-slate-400">Split</button>
                 </div>
               )}
 
-              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
+              <div className={`${panelsStacked && ollamaOpen && dockView === 'ai' ? 'hidden' : 'flex-1'} min-h-0 overflow-y-auto p-4 space-y-4 text-xs`}>
                 {/* ADD / IMPORT TOOL */}
                 {activeTool === 'add' && (
                   <>
@@ -4700,17 +4775,17 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               {inspectorLayout.floating && (
                 <>
                   <div
-                    onPointerDown={(e) => startPanelResize(e, 'inspector', 'e', inspectorLayout)}
+                    onPointerDown={(e) => startPanelResize(e, 'inspector', 'e', inspectorLayout)} style={PANEL_TOUCH}
                     title="Drag right edge to resize width"
                     className="absolute right-0 top-0 bottom-3 w-1.5 cursor-ew-resize hover:bg-sky-400/50 transition z-40"
                   />
                   <div
-                    onPointerDown={(e) => startPanelResize(e, 'inspector', 's', inspectorLayout)}
+                    onPointerDown={(e) => startPanelResize(e, 'inspector', 's', inspectorLayout)} style={PANEL_TOUCH}
                     title="Drag bottom edge to resize height"
                     className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize hover:bg-sky-400/50 transition z-40"
                   />
                   <div
-                    onPointerDown={(e) => startPanelResize(e, 'inspector', 'se', inspectorLayout)}
+                    onPointerDown={(e) => startPanelResize(e, 'inspector', 'se', inspectorLayout)} style={PANEL_TOUCH}
                     title="Drag corner to resize window"
                     className="absolute right-0 bottom-0 w-3.5 h-3.5 cursor-nwse-resize flex items-end justify-end p-0.5 text-[9px] text-slate-500 hover:text-sky-300 z-40"
                   >
@@ -4719,7 +4794,11 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 </>
               )}
               {panelsStacked && ollamaOpen && (
-              <div data-testid="ai-docked" className="flex-1 min-h-[140px] border-t border-purple-500/40 flex flex-col overflow-hidden bg-slate-950/40">
+              <div
+                data-testid="ai-docked"
+                style={dockView === 'ai' ? undefined : { flex: '0 0 auto', height: '40%', minHeight: 200, maxHeight: '60%' }}
+                className={`${dockView === 'tools' ? 'hidden' : dockView === 'ai' ? 'flex-1' : ''} border-t border-purple-500/40 flex flex-col overflow-hidden bg-slate-950/40`}
+              >
                 <div data-testid="ai-panel-header" className="px-3 py-2 border-b border-purple-500/30 flex items-center justify-between shrink-0">
                   <span className="text-xs font-bold text-purple-200">AI Help</span>
                   <div className="flex items-center gap-1.5">
@@ -4727,6 +4806,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     <button data-testid="ai-connect" onClick={connectOllama} className="px-2 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-[10px] font-semibold text-white">
                       {ollamaStatus === 'connected' ? 'Connected' : 'Connect'}
                     </button>
+                    <button data-testid="ai-docked-close" type="button" onClick={() => setOllamaOpen(false)} title="Close AI Help" className="text-purple-300 hover:text-white text-xs px-1">✕</button>
                   </div>
                 </div>
                 <div className="p-3 flex-1 overflow-y-auto space-y-2 text-xs min-h-0">
@@ -4761,7 +4841,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 className="fixed z-30 glass-panel border border-purple-500/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
               >
                 <div
-                  onPointerDown={(e) => startPanelDrag(e, 'aiPanel', aiPanelPos.x, aiPanelPos.y, aiPanelPos.w)}
+                  onPointerDown={(e) => startPanelDrag(e, 'aiPanel', aiPanelPos.x, aiPanelPos.y, aiPanelPos.w)} style={PANEL_TOUCH}
                   data-testid="ai-panel-header"
                   title="Drag this header onto the tool dock to snap AI Help into the column."
                   className="px-3.5 py-2.5 bg-purple-950/50 border-b border-purple-500/30 flex items-center justify-between cursor-grab active:cursor-grabbing shrink-0"
@@ -4809,22 +4889,22 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 </div>
 
                 <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'w', aiPanelPos)}
+                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'w', aiPanelPos)} style={PANEL_TOUCH}
                   title="Drag left edge to resize width"
                   className="absolute left-0 top-0 bottom-3 w-1.5 cursor-ew-resize hover:bg-purple-400/50 transition z-40"
                 />
                 <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'e', aiPanelPos)}
+                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'e', aiPanelPos)} style={PANEL_TOUCH}
                   title="Drag right edge to resize width"
                   className="absolute right-0 top-0 bottom-3 w-1.5 cursor-ew-resize hover:bg-purple-400/50 transition z-40"
                 />
                 <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 's', aiPanelPos)}
+                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 's', aiPanelPos)} style={PANEL_TOUCH}
                   title="Drag bottom edge to resize height"
                   className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize hover:bg-purple-400/50 transition z-40"
                 />
                 <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'se', aiPanelPos)}
+                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'se', aiPanelPos)} style={PANEL_TOUCH}
                   title="Drag corner to resize AI window"
                   className="absolute right-0 bottom-0 w-3.5 h-3.5 cursor-nwse-resize flex items-end justify-end p-0.5 text-[9px] text-purple-400/70 hover:text-purple-200 z-40"
                 >
