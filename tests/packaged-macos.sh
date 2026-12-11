@@ -7,7 +7,11 @@ LOG="${SNAPPART_BOOT_LOG:-$PWD/test-results/boot.log}"
 SHOT="${SNAPPART_SHOT:-$PWD/test-results/macos-window.png}"
 rm -f "$LOG" "$SHOT"
 
-APP=$(find src-tauri/target/release/bundle/macos -name '*.app' -maxdepth 2 | head -1)
+if [[ -n "${SNAPPART_APP:-}" ]]; then
+  APP="$SNAPPART_APP"
+else
+  APP=$(find src-tauri/target/release/bundle/macos -name '*.app' -maxdepth 2 | head -1)
+fi
 if [[ -z "${APP}" || ! -d "${APP}" ]]; then
   echo "No packaged .app was found under src-tauri/target/release/bundle/macos"
   exit 1

@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - 'mac-v*'
   pull_request:
   workflow_dispatch:
     inputs:
@@ -17,6 +18,8 @@ permissions:
 
 jobs:
   test:
+    # mac-v* tags only build and attach the macOS disk image.
+    if: ${{ !startsWith(github.ref, 'refs/tags/mac-v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -168,3 +171,98 @@ jobs:
             Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
 
             macOS: right-click the app and choose Open, or run `xattr -dr com.apple.quarantine "/Applications/SnapPart 3D.app"`.
+
+  # Attach a universal disk image to an existing release. Does not edit the
+  # release body or replace the Windows installers. macOS 13 runners are gone;
+  # macos-15-intel is the free Intel image and can still link both slices.
+  macos-universal-dmg:
+    name: Universal disk image
+    if: startsWith(github.ref, 'refs/tags/mac-v')
+    runs-on: macos-15-intel
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: npm ci
+      - name: Build the universal disk image
+        run: npx tauri build --target universal-apple-darwin
+      - name: Open the disk image and record the window
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if [[ ${#dmgs[@]} -ne 1 ]]; then
+            echo "Expected one disk image, found ${#dmgs[@]}"
+            find src-tauri/target -name '*.dmg' -print
+            exit 1
+          fi
+          rel="${GITHUB_REF_NAME#mac-}"
+          ver="${rel#v}"
+          expected="SnapPart.3D_${ver}_universal.dmg"
+          mkdir -p "$RUNNER_TEMP/snappart-upload"
+          cp "${dmgs[0]}" "$RUNNER_TEMP/snappart-upload/$expected"
+          echo "DMG=$RUNNER_TEMP/snappart-upload/$expected" >> "$GITHUB_ENV"
+          mount="$RUNNER_TEMP/snappart-dmg"
+          mkdir -p "$mount"
+          hdiutil attach "$RUNNER_TEMP/snappart-upload/$expected" -nobrowse -mountpoint "$mount"
+          app=$(find "$mount" -name '*.app' -maxdepth 3 | head -1)
+          if [[ -z "$app" || ! -d "$app" ]]; then
+            echo "The disk image did not contain an app"
+            hdiutil detach "$mount" || true
+            exit 1
+          fi
+          bin="$app/Contents/MacOS/snappart-3d"
+          if [[ ! -x "$bin" ]]; then
+            bin=$(find "$app/Contents/MacOS" -type f ! -name '*.dylib' | head -1)
+          fi
+          info=$(lipo -info "$bin")
+          echo "$info"
+          echo "$info" | grep -q x86_64
+          echo "$info" | grep -q arm64
+          trap 'hdiutil detach "$mount" || true' EXIT
+          SNAPPART_APP="$app" bash tests/packaged-macos.sh
+      - name: Upload the smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg-smoke
+          path: |
+            test-results/macos-window.png
+            test-results/macos-shots
+          if-no-files-found: warn
+      - name: Attach the disk image to the existing release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rel="${GITHUB_REF_NAME#mac-}"
+          before=$(gh release view "$rel" --json isDraft,body,assets --jq '{draft:.isDraft,body:.body,names:([.assets[].name]|sort)}')
+          gh release upload "$rel" "$DMG" --clobber
+          after=$(gh release view "$rel" --json isDraft,body,assets --jq '{draft:.isDraft,body:.body,names:([.assets[].name]|sort)}')
+          python3 - "$before" "$after" "$DMG" << 'PY'
+          import json, pathlib, sys
+          before = json.loads(sys.argv[1])
+          after = json.loads(sys.argv[2])
+          dmg = pathlib.Path(sys.argv[3]).name
+          if before["body"] != after["body"]:
+              raise SystemExit("The release notes changed")
+          if "prototype" in after["body"].lower():
+              raise SystemExit("The release notes say prototype")
+          if after["draft"]:
+              raise SystemExit("The release is a draft")
+          names = set(after["names"])
+          for required in ("SnapPart.3D_0.1.3_x64-setup.exe", "SnapPart.3D_0.1.3_x64_en-US.msi", dmg):
+              if required not in names:
+                  raise SystemExit("Missing release asset: " + required + " have " + ", ".join(sorted(names)))
+          windows = {"SnapPart.3D_0.1.3_x64-setup.exe", "SnapPart.3D_0.1.3_x64_en-US.msi"}
+          if not windows.issubset(set(before["names"])):
+              raise SystemExit("Windows assets were not on the release before the upload")
+          print("attached", dmg)
+          PY
