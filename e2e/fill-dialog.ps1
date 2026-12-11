@@ -14,6 +14,7 @@ using System.Runtime.InteropServices;
 public class SnapDialogWin {
   public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWnd, EnumProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -21,6 +22,15 @@ public class SnapDialogWin {
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   public static void ClickHwnd(IntPtr hWnd) { PostMessage(hWnd, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
+  public static IntPtr FindLabeled(IntPtr parent, string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(parent, (hWnd, lParam) => {
+      var text = TextOf(hWnd).Replace("&", "");
+      if (text == title) { found = hWnd; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   public static IntPtr RootOf(IntPtr hWnd) {
     var root = GetAncestor(hWnd, 2);
     return root == IntPtr.Zero ? hWnd : root;
@@ -104,6 +114,12 @@ $value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pat
 $value.SetValue($FilePath)
 Start-Sleep -Milliseconds 300
 $written = $value.Current.Value
+$nativeOk = [SnapDialogWin]::FindLabeled($dialogHandle, $buttonName)
+if ($nativeOk -ne [IntPtr]::Zero) {
+  [SnapDialogWin]::ClickHwnd($nativeOk)
+  Write-Output "dialog-$Kind $FilePath box=$written button=hwnd"
+  exit 0
+}
 $ok = $null
 $labels = @()
 foreach ($typeName in @('Button', 'SplitButton')) {
