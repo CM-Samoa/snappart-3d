@@ -105,32 +105,70 @@
     return [turned[0], turned[1] + part.h / 2, turned[2]];
   }
 
-  function checksum(arr) {
-    let hash = 2166136261;
-    const step = Math.max(1, Math.floor((arr ? arr.length : 0) / 80));
-    const data = arr || [];
-    for (let i = 0; i < data.length; i += step) {
-      hash ^= Math.round((data[i] || 0) * 1000);
-      hash = Math.imul(hash, 16777619);
+  // Hash every number in a mesh. The cache key used to sample about 80 values,
+  // so two different meshes (or a mirrored copy) with the same size and counts
+  // could share one cache entry and show, merge or export the wrong geometry.
+  // Two 32-bit hashes of the full contents make an accidental match negligible.
+  const hashBuffer = new ArrayBuffer(4);
+  const hashFloat = new Float32Array(hashBuffer);
+  const hashBits = new Uint32Array(hashBuffer);
+  const meshHashes = new WeakMap();
+
+  function hashArray(arr, asFloat) {
+    let h1 = 2166136261;
+    let h2 = 0x9747b28c;
+    const count = arr ? arr.length : 0;
+    for (let i = 0; i < count; i++) {
+      let bits;
+      if (asFloat) {
+        hashFloat[0] = arr[i];
+        bits = hashBits[0];
+      } else {
+        bits = arr[i] >>> 0;
+      }
+      h1 = Math.imul(h1 ^ bits, 16777619);
+      h2 = Math.imul(h2 ^ bits, 0x5bd1e995);
+      h2 ^= h2 >>> 15;
     }
-    return hash >>> 0;
+    return (h1 >>> 0).toString(36) + '.' + (h2 >>> 0).toString(36);
+  }
+
+  // Hashing a large mesh takes a few milliseconds, so remember the result for
+  // each mesh object. It is recomputed when the position or index array is
+  // replaced or changes length.
+  function meshSignature(mesh) {
+    if (!mesh) return '';
+    const positions = mesh.positions || [];
+    const indices = mesh.indices || [];
+    const hit = meshHashes.get(mesh);
+    if (hit && hit.positions === positions && hit.indices === indices
+      && hit.positionCount === positions.length && hit.indexCount === indices.length) {
+      return hit.key;
+    }
+    const key = positions.length + ':' + hashArray(positions, true) + '/' + indices.length + ':' + hashArray(indices, false);
+    meshHashes.set(mesh, {
+      positions,
+      indices,
+      positionCount: positions.length,
+      indexCount: indices.length,
+      key,
+    });
+    return key;
   }
 
   function signature(part) {
-    const mesh = part.mesh;
     return JSON.stringify({
       shape: part.shape,
       w: part.w,
       d: part.d,
       h: part.h,
+      base: part.base || null,
       features: part.features || [],
       indents: part.indents || [],
       hollow: part.hollow || null,
       bevel: part.bevel || null,
       pins: part.pins || [],
-      len: mesh ? mesh.positions.length : 0,
-      sum: mesh ? checksum(mesh.positions) : 0,
-      idx: mesh ? checksum(mesh.indices || []) : 0,
+      mesh: meshSignature(part.mesh),
     });
   }
 

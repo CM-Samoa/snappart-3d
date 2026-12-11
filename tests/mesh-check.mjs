@@ -217,6 +217,68 @@ const fused3mf = api.export3MF([fused]);
 if (!fusedStl || fusedStl.length < 200) throw new Error('merged stl missing');
 if (!fused3mf || fused3mf[0] !== 0x50) throw new Error('merged 3mf missing');
 
+// Cache regression: meshes with the same size and counts but different
+// geometry must not share a cache entry, and a mirrored copy must not come back
+// as the original. The old key sampled about 80 numbers and missed both.
+function prismMesh(sides, notch) {
+  const positions = [];
+  const indices = [];
+  const radius = 20;
+  const height = 20;
+  for (let i = 0; i < sides; i++) {
+    const angle = (i / sides) * Math.PI * 2;
+    positions.push(Math.cos(angle) * radius, 0, Math.sin(angle) * radius);
+  }
+  for (let i = 0; i < sides; i++) {
+    const angle = (i / sides) * Math.PI * 2;
+    const ring = notch && i === 7 ? radius * 0.8 : radius;
+    positions.push(Math.cos(angle) * ring, height, Math.sin(angle) * ring);
+  }
+  const bottom = positions.length / 3;
+  positions.push(0, 0, 0);
+  const top = bottom + 1;
+  positions.push(0, height, 0);
+  for (let i = 0; i < sides; i++) {
+    const next = (i + 1) % sides;
+    indices.push(bottom, next, i);
+    indices.push(top, sides + i, sides + next);
+    indices.push(i, next, sides + next);
+    indices.push(i, sides + next, sides + i);
+  }
+  return { positions, indices };
+}
+function meshPart(mesh) {
+  return part({ shape: 'mesh', w: 40, h: 20, d: 40, base: { w: 40, h: 20, d: 40 }, mesh });
+}
+function sumAxis(local, axis) {
+  let total = 0;
+  for (let i = axis; i < local.positions.length; i += 3) total += local.positions[i];
+  return total;
+}
+const plainPrism = api.buildLocal(meshPart(prismMesh(200, false)));
+const notchedPrism = api.buildLocal(meshPart(prismMesh(200, true)));
+if (!plainPrism || !notchedPrism) throw new Error('prism meshes did not build');
+if (plainPrism === notchedPrism) throw new Error('different meshes shared one cache entry');
+if (!(stats(notchedPrism).volume < stats(plainPrism).volume - 10)) {
+  throw new Error('the notched mesh did not keep its notch ' + stats(notchedPrism).volume + ' vs ' + stats(plainPrism).volume);
+}
+const flipped = prismMesh(200, true);
+for (let i = 2; i < flipped.positions.length; i += 3) flipped.positions[i] = -flipped.positions[i];
+for (let i = 0; i < flipped.indices.length; i += 3) {
+  const swap = flipped.indices[i + 1];
+  flipped.indices[i + 1] = flipped.indices[i + 2];
+  flipped.indices[i + 2] = swap;
+}
+const mirrored = api.buildLocal(meshPart(flipped));
+if (!mirrored || mirrored === notchedPrism) throw new Error('mirrored mesh came back from the cache as the original');
+const notchZ = sumAxis(notchedPrism, 2);
+const mirrorZ = sumAxis(mirrored, 2);
+if (Math.abs(notchZ) < 0.5 || Math.abs(notchZ + mirrorZ) > 0.05) {
+  throw new Error('mirrored mesh is not the z mirror of the original ' + notchZ + ' vs ' + mirrorZ);
+}
+const again = meshPart(prismMesh(200, true));
+if (api.buildLocal(again).positions.length !== notchedPrism.positions.length) throw new Error('identical meshes should still match');
+
 console.log('mesh checks passed', {
   box: boxStats.tris,
   hole: holeStats.tris,
