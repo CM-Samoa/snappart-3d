@@ -30,6 +30,19 @@ public class SnapDialogWin {
     mouse_event(0x0002, 0, 0, 0, System.UIntPtr.Zero);
     mouse_event(0x0004, 0, 0, 0, System.UIntPtr.Zero);
   }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  public static IntPtr FindFirstButton(IntPtr parent, string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(parent, (hWnd, lParam) => {
+      if (found != IntPtr.Zero) return false;
+      var text = TextOf(hWnd).Replace("&", "");
+      if (text == title && ClassOf(hWnd) == "Button") { found = hWnd; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   public static void SetText(IntPtr hWnd, string text) { SendMessage(hWnd, 0x000C, IntPtr.Zero, text); }
   public static IntPtr FindId(IntPtr parent, int id) {
     IntPtr found = IntPtr.Zero;
@@ -135,29 +148,13 @@ if (-not $target) { throw "The file name box was not found in '$([SnapDialogWin]
 
 $value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
 $value.SetValue($FilePath)
-Start-Sleep -Milliseconds 300
-$best = $null
-$bestY = -1
-[SnapDialogWin]::Refresh()
-for ($n = 0; $n -lt [SnapDialogWin]::Handles.Count; $n++) {
-  $window = [System.Windows.Automation.AutomationElement]::FromHandle([SnapDialogWin]::Handles[$n])
-  foreach ($typeName in @('Button', 'SplitButton')) {
-    $buttons = $window.FindAll(
-      [System.Windows.Automation.TreeScope]::Descendants,
-      (New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::$typeName))
-    )
-    foreach ($item in $buttons) {
-      $label = ($item.Current.Name -replace '&', '').Trim()
-      if ($label -ne $buttonName) { continue }
-      $y = [int]$item.Current.BoundingRectangle.Y
-      if ($y -gt $bestY) { $bestY = $y; $best = $item }
-    }
-  }
-}
-if (-not $best) { throw "The $buttonName button was not found on screen." }
-$rect = $best.Current.BoundingRectangle
-[SnapDialogWin]::ClickAt([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
-Write-Output "dialog-$Kind $FilePath y=$bestY"
+Start-Sleep -Milliseconds 200
+$button = [SnapDialogWin]::FindFirstButton($dialogHandle, $buttonName)
+if ($button -eq [IntPtr]::Zero) { throw "No Win32 $buttonName button." }
+$rect = New-Object SnapDialogWin+RECT
+[SnapDialogWin]::GetWindowRect($button, [ref]$rect) | Out-Null
+$x = [int](($rect.Left + $rect.Right) / 2)
+$y = [int](($rect.Top + $rect.Bottom) / 2)
+[SnapDialogWin]::ClickAt($x, $y)
+Write-Output "dialog-$Kind $FilePath click=$x,$y"
 exit 0
