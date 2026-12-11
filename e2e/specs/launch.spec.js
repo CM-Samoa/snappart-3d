@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { logScreenshot } from '../png-log.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const fixtureDir = path.join(os.homedir(), 'snappart-fixtures');
@@ -51,6 +52,7 @@ describe('SnapPart 3D packaged app', () => {
       const file = path.join(shotDir, String(shotIndex).padStart(2, '0') + '-' + name + '.png');
       await browser.saveScreenshot(file);
       console.log('screenshot ' + file);
+      if (/combine|import|hollow|hole/.test(name)) logScreenshot(name, file);
     }
 
     async function clickId(id) {
