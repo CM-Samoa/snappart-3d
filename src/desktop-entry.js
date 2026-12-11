@@ -1,4 +1,3 @@
-import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { save, open } from '@tauri-apps/plugin-dialog';
 import { writeFile, readFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
@@ -36,20 +35,41 @@ async function browserHttp(url, opts) {
 async function http(url, opts) {
   const options = opts || {};
   if (!isTauri()) return browserHttp(url, options);
-  const timeoutMs = options.timeoutMs || 20000;
   try {
-    const res = await tauriFetch(url, {
+    const reply = await invoke('http_request', {
       method: options.method || 'GET',
+      url: String(url),
       headers: options.headers || {},
-      body: options.body,
-      connectTimeout: timeoutMs,
+      body: options.body == null ? null : String(options.body),
     });
-    const text = await res.text();
-    return { ok: res.ok, status: res.status, text };
+    return {
+      ok: !!(reply && reply.ok),
+      status: reply && reply.status ? reply.status : 0,
+      text: reply && reply.text ? reply.text : '',
+      error: reply && reply.error ? reply.error : '',
+    };
   } catch (err) {
-    const message = err && err.message ? String(err.message) : '';
+    const message = err && err.message ? String(err.message) : 'network';
     const timedOut = /timeout|timed out/i.test(message);
-    return { ok: false, status: 0, text: '', error: timedOut ? 'timeout' : 'network' };
+    return { ok: false, status: 0, text: '', error: timedOut ? 'timeout' : message };
+  }
+}
+
+async function readBytes(path) {
+  const bytes = await readFile(path);
+  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+}
+
+async function testConfig() {
+  if (!isTauri()) return { fixtures: '', ollama: '' };
+  try {
+    const cfg = await invoke('packaged_test_config');
+    return {
+      fixtures: cfg && cfg.fixtures ? cfg.fixtures : '',
+      ollama: cfg && cfg.ollama ? cfg.ollama : '',
+    };
+  } catch (err) {
+    return { fixtures: '', ollama: '' };
   }
 }
 
@@ -109,6 +129,8 @@ async function keyClear(account) {
 globalThis.SnapPartDesktop = {
   isTauri,
   http,
+  readBytes,
+  testConfig,
   saveBytes,
   openFile,
   keySet,

@@ -1004,21 +1004,27 @@
 
           let mesh;
           let usedSolid = false;
-          const solid = window.SnapPartMesh && window.SnapPartMesh.isReady() ? window.SnapPartMesh.buildLocal(part) : null;
-          if (solid && solid.positions && solid.indices && solid.indices.length >= 3) {
+          const drawn = window.SnapPartMesh && window.SnapPartMesh.displayTriangles
+            ? window.SnapPartMesh.displayTriangles(part)
+            : null;
+          if (drawn && drawn.positions && drawn.indices && drawn.indices.length >= 3) {
             usedSolid = true;
-            const count = solid.indices.length;
+            const count = drawn.indices.length;
             const flat = new Float32Array(count * 3);
             for (let i = 0; i < count; i++) {
-              const vi = solid.indices[i] * 3;
-              flat[i * 3] = solid.positions[vi];
-              flat[i * 3 + 1] = solid.positions[vi + 1];
-              flat[i * 3 + 2] = solid.positions[vi + 2];
+              const vi = drawn.indices[i] * 3;
+              flat[i * 3] = drawn.positions[vi];
+              flat[i * 3 + 1] = drawn.positions[vi + 1];
+              flat[i * 3 + 2] = drawn.positions[vi + 2];
             }
             const geo = new THREE.BufferGeometry();
             geo.setAttribute('position', new THREE.BufferAttribute(flat, 3));
             geo.computeVertexNormals();
             mesh = new THREE.Mesh(geo, mat);
+            mesh.userData.triangles = count / 3;
+            mesh.userData.solid = !!drawn.solid;
+          } else if (part.shape === 'mesh') {
+            mesh = null;
           } else if (part.shape === 'cylinder') {
             const r = Math.min(part.w, part.d) / 2;
             mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, part.h, 36), mat);
@@ -1100,10 +1106,13 @@
             mesh.position.y = part.h / 2;
           }
 
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-          mesh.userData.partId = part.id;
-          group.add(mesh);
+          if (mesh) {
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.userData.partId = part.id;
+            mesh.userData.role = 'part';
+            group.add(mesh);
+          }
 
           if (!usedSolid && part.hollow && part.hollow.mode === 'rib') {
             const count = part.hollow.ribCount || 3;
@@ -1163,13 +1172,14 @@
             group.add(pinMesh);
           });
 
-          if (isSelected || theme === 'blueprint') {
-            const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(part.w + 0.6, part.h + 0.6, part.d + 0.6));
+          if ((isSelected || theme === 'blueprint') && mesh && mesh.geometry) {
+            const edges = new THREE.EdgesGeometry(mesh.geometry);
             const wire = new THREE.LineSegments(
               edges,
               new THREE.LineBasicMaterial({ color: isSelected ? 0x38bdf8 : 0x7dd3fc })
             );
-            wire.position.y = part.h / 2;
+            wire.position.copy(mesh.position);
+            wire.userData.role = 'outline';
             group.add(wire);
           }
 
@@ -1470,6 +1480,17 @@
         const bedPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
         let mode = null;
+        let boxStart = null;
+        let boxRect = null;
+        const selectionBox = document.createElement('div');
+        selectionBox.setAttribute('data-testid', 'box-select');
+        selectionBox.style.display = 'none';
+        selectionBox.style.position = 'fixed';
+        selectionBox.style.border = '1px solid #38bdf8';
+        selectionBox.style.background = 'rgba(56, 189, 248, 0.15)';
+        selectionBox.style.zIndex = '40';
+        selectionBox.style.pointerEvents = 'none';
+        document.body.appendChild(selectionBox);
         let prevX = 0, prevY = 0;
         let activePartId = null;
         let activeHandle = null;
@@ -1603,7 +1624,7 @@
                 }
               }
 
-              if (s.activeTool === 'merge') {
+              if (s.activeTool === 'merge' || e.shiftKey || e.ctrlKey || e.metaKey) {
                 setSelectedIds(prev => prev.includes(hitId) ? prev.filter(id => id !== hitId) : [...prev, hitId]);
                 return;
               }
@@ -1622,6 +1643,17 @@
             }
           }
 
+          if ((e.shiftKey || e.ctrlKey || e.metaKey) && e.button === 0) {
+            mode = 'boxSelect';
+            boxStart = { x: e.clientX, y: e.clientY };
+            boxRect = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
+            selectionBox.style.display = 'block';
+            selectionBox.style.left = e.clientX + 'px';
+            selectionBox.style.top = e.clientY + 'px';
+            selectionBox.style.width = '0px';
+            selectionBox.style.height = '0px';
+            return;
+          }
           mode = 'orbit';
         };
 
@@ -1637,6 +1669,20 @@
             c.theta -= dx * 0.0075;
             c.phi -= dy * 0.0075;
             updateCamera();
+            return;
+          }
+
+          if (mode === 'boxSelect' && boxStart) {
+            boxRect = {
+              x0: Math.min(boxStart.x, e.clientX),
+              y0: Math.min(boxStart.y, e.clientY),
+              x1: Math.max(boxStart.x, e.clientX),
+              y1: Math.max(boxStart.y, e.clientY),
+            };
+            selectionBox.style.left = boxRect.x0 + 'px';
+            selectionBox.style.top = boxRect.y0 + 'px';
+            selectionBox.style.width = (boxRect.x1 - boxRect.x0) + 'px';
+            selectionBox.style.height = (boxRect.y1 - boxRect.y0) + 'px';
             return;
           }
 
@@ -1817,6 +1863,34 @@
         };
 
         const onPointerUp = () => {
+          if (mode === 'boxSelect' && boxRect) {
+            const picked = [];
+            const domRect = dom.getBoundingClientRect();
+            stateRef.current.parts.forEach((part) => {
+              const corners = [
+                [-part.w / 2, 0, -part.d / 2],
+                [part.w / 2, part.h, part.d / 2],
+                [0, part.h / 2, 0],
+              ];
+              const hit = corners.some((corner) => {
+                const turned = window.SnapPartMesh.rotateXYZ(corner[0], corner[1] - part.h / 2, corner[2], part.rx, part.ry, part.rz);
+                const world = new THREE.Vector3(
+                  turned[0] + (part.x || 0),
+                  turned[1] + (part.y || 0) + part.h / 2,
+                  turned[2] + (part.z || 0)
+                );
+                const projected = world.project(camera);
+                const sx = (projected.x * 0.5 + 0.5) * domRect.width + domRect.left;
+                const sy = (-projected.y * 0.5 + 0.5) * domRect.height + domRect.top;
+                return sx >= boxRect.x0 && sx <= boxRect.x1 && sy >= boxRect.y0 && sy <= boxRect.y1;
+              });
+              if (hit) picked.push(part.id);
+            });
+            if (picked.length) setSelectedIds(picked);
+          }
+          selectionBox.style.display = 'none';
+          boxStart = null;
+          boxRect = null;
           mode = null;
           activePartId = null;
           activeHandle = null;
@@ -1861,6 +1935,7 @@
           window.removeEventListener('pointermove', onPointerMove);
           window.removeEventListener('pointerup', onPointerUp);
           dom.removeEventListener('wheel', onWheel);
+          selectionBox.remove();
         };
       }, [pushUndo, updateCamera, showToast]);
 
@@ -1929,18 +2004,19 @@
       };
 
       const mergeSelectedParts = () => {
-        if (selectedIds.length < 2) {
+        if (stateRef.current.selectedIds.length < 2) {
           showToast('Select at least 2 pieces to merge');
           return;
         }
-        const selected = parts.filter(p => selectedIds.includes(p.id));
+        const live = stateRef.current;
+        const selected = live.parts.filter(p => live.selectedIds.includes(p.id));
         if (!window.SnapPartMesh || !window.SnapPartMesh.isReady()) {
           showToast('Modeling tools are still starting. Try the merge again in a moment.');
           return;
         }
         const spec = window.SnapPartMesh.mergeParts(selected);
         if (!spec) {
-          showToast('Could not fuse those parts into one solid.');
+          showToast(window.SnapPartMeshError || 'Could not fuse those parts into one solid.');
           return;
         }
         pushUndo();
@@ -2169,7 +2245,7 @@
             const picked = await desktop.openFile();
             if (picked && picked.bytes) await importBytes(picked.name, picked.bytes);
           } catch (err) {
-            showToast('Could not open that file.');
+            showToast(err && err.message ? String(err.message) : 'Could not open that file.');
           }
           return;
         }
@@ -2649,6 +2725,49 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         exportSTL: () => window.SnapPartMesh.exportSTL(stateRef.current.parts),
         export3MF: () => window.SnapPartMesh.export3MF(stateRef.current.parts),
         importBytes: (name, bytes) => importBytesRef.current(name, bytes),
+        importPath: async (filePath) => {
+          const desktop = window.SnapPartDesktop;
+          if (!desktop || !desktop.readBytes) return { error: 'File reading is only available in the desktop app.' };
+          try {
+            const bytes = await desktop.readBytes(filePath);
+            const name = String(filePath).split(/[/\\]/).pop() || 'model';
+            const parsed = await importBytesRef.current(name, bytes);
+            if (!parsed || parsed.error) return { error: parsed && parsed.error ? parsed.error : 'Could not read that file.' };
+            return { ok: true, message: parsed.message, count: parsed.parts.length };
+          } catch (err) {
+            const message = err && err.message ? String(err.message) : 'Could not open that file.';
+            showToast(message);
+            return { error: message };
+          }
+        },
+        seedParts: (specs) => new Promise((resolve) => {
+          const made = (specs || []).map((spec) => Object.assign({
+            features: [], indents: [], pins: [], bevel: null, hollow: null,
+            rx: 0, ry: 0, rz: 0, y: 0, x: 0, z: 0, color: 0x38bdf8,
+          }, spec, { id: nextId() }));
+          setParts(made);
+          setSelectedIds(made.map((item) => item.id));
+          setTimeout(() => resolve(made.map((item) => item.id)), 30);
+        }),
+        combineSelected: () => mergeSelectedParts(),
+        clearParts: () => { setParts([]); setSelectedIds([]); },
+        renderedStats: () => {
+          const rootNode = partsGroupRef.current;
+          if (!rootNode) return [];
+          const stats = [];
+          rootNode.traverse((node) => {
+            if (!node.isMesh || node.userData.role !== 'part') return;
+            let owner = node;
+            while (owner && owner.userData.partId == null) owner = owner.parent;
+            const attr = node.geometry && node.geometry.getAttribute && node.geometry.getAttribute('position');
+            stats.push({
+              id: owner ? owner.userData.partId : null,
+              triangles: node.userData.triangles || (attr ? attr.count / 3 : 0),
+              solid: !!node.userData.solid,
+            });
+          });
+          return stats;
+        },
         ready: () => !!(window.SnapPartMesh && window.SnapPartMesh.isReady()),
       };
 
@@ -3704,7 +3823,14 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   {parts.map(p => (
                     <button
                       key={p.id}
-                      onClick={() => setSelectedIds([p.id])}
+                      data-testid={'part-' + p.id}
+                      onClick={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                          setSelectedIds((prev) => prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]);
+                        } else {
+                          setSelectedIds([p.id]);
+                        }
+                      }}
                       className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left text-xs ${
                         selectedIds.includes(p.id) ? 'bg-sky-500/20 text-sky-200 border border-sky-500/40' : 'hover:bg-slate-800/80 text-slate-300'
                       }`}
@@ -3832,9 +3958,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   <label className="block text-slate-400">Base URL
                     <input data-testid="ai-base-url" value={baseUrlValue} onChange={(e) => setAiSettings(prev => ({ ...prev, urls: { ...prev.urls, [preset.id]: e.target.value } }))} placeholder="http://100.66.193.22:11434" className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
                   </label>
-                  <label className="block text-slate-400">API key
+                  <label className="block text-slate-400">{preset.needsKey ? 'API key' : 'API key (optional)'}
                     <span className="mt-1 flex gap-1.5">
-                      <input data-testid="ai-key" type={showAiKey ? 'text' : 'password'} value={aiKey} onChange={(e) => setAiKey(e.target.value)} autoComplete="off" className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
+                      <input data-testid="ai-key" type={showAiKey ? 'text' : 'password'} value={aiKey} onChange={(e) => setAiKey(e.target.value)} autoComplete="off" placeholder={preset.needsKey ? '' : 'Not required'} className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
                       <button type="button" onClick={() => setShowAiKey(v => !v)} className="px-2 rounded-xl border border-slate-700 text-slate-300">{showAiKey ? 'Hide' : 'Show'}</button>
                     </span>
                   </label>
@@ -3849,7 +3975,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     <datalist id="ai-model-list">{aiModelChoices.map(name => <option key={name} value={name} />)}</datalist>
                   </label>
                   <div className="flex gap-1.5">
-                    <button data-testid="ai-fetch-models" type="button" onClick={connectOllama} className="px-3 py-1.5 rounded-lg border border-purple-400 text-purple-100">Fetch models</button>
+                    <button data-testid="ai-refresh-models" type="button" onClick={connectOllama} className="px-3 py-1.5 rounded-lg border border-purple-400 text-purple-100">Refresh models</button>
                     <button data-testid="ai-test" type="button" onClick={connectOllama} className="px-3 py-1.5 rounded-lg bg-purple-500 text-white font-semibold">Test connection</button>
                     <button type="button" onClick={() => aiImageInputRef.current && aiImageInputRef.current.click()} className="px-3 py-1.5 rounded-lg border border-slate-600 text-slate-200">Attach image</button>
                   </div>

@@ -1,7 +1,10 @@
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+
+let ollamaMock;
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const exeName = process.platform === 'win32' ? 'snappart-3d.exe' : 'snappart-3d';
@@ -38,7 +41,31 @@ export const config = {
   reporters: ['spec'],
   mochaOpts: {
     ui: 'bdd',
-    timeout: 90000,
+    timeout: 180000,
+  },
+  onPrepare() {
+    const mock = path.join(root, 'tests', 'ollama-mock.mjs');
+    ollamaMock = spawn(process.execPath, [mock], {
+      env: { ...process.env, PORT: '18114' },
+      stdio: 'inherit',
+    });
+    const started = Date.now();
+    await new Promise((resolve, reject) => {
+      const tick = () => {
+        const socket = net.connect(18114, '127.0.0.1', () => {
+          socket.end();
+          resolve();
+        });
+        socket.on('error', () => {
+          if (Date.now() - started > 10000) reject(new Error('The Ollama mock did not start.'));
+          else setTimeout(tick, 100);
+        });
+      };
+      tick();
+    });
+  },
+  onComplete() {
+    if (ollamaMock && !ollamaMock.killed) ollamaMock.kill();
   },
   beforeSession() {
     tauriDriver = spawn(driverBin, [], { stdio: 'inherit' });

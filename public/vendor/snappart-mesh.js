@@ -101,7 +101,8 @@
     const cx = part.x || 0;
     const cy = (part.y || 0) + part.h / 2;
     const cz = part.z || 0;
-    return rotateXYZInverse(point.x - cx, point.y - cy, point.z - cz, part.rx, part.ry, part.rz);
+    const turned = rotateXYZInverse(point.x - cx, point.y - cy, point.z - cz, part.rx, part.ry, part.rz);
+    return [turned[0], turned[1] + part.h / 2, turned[2]];
   }
 
   function checksum(arr) {
@@ -185,30 +186,101 @@
     return shape;
   }
 
+  function scaledMesh(part) {
+    const src = part.mesh.positions;
+    const sx = part.base && part.base.w ? part.w / part.base.w : 1;
+    const sy = part.base && part.base.h ? part.h / part.base.h : 1;
+    const sz = part.base && part.base.d ? part.d / part.base.d : 1;
+    const positions = new Float32Array(src.length);
+    for (let i = 0; i < src.length; i += 3) {
+      positions[i] = src[i] * sx;
+      positions[i + 1] = src[i + 1] * sy;
+      positions[i + 2] = src[i + 2] * sz;
+    }
+    let indices = part.mesh.indices;
+    if (!indices || !indices.length) {
+      indices = new Uint32Array(positions.length / 3);
+      for (let i = 0; i < indices.length; i++) indices[i] = i;
+    } else if (!(indices instanceof Uint32Array)) {
+      indices = new Uint32Array(indices);
+    }
+    return { positions, indices };
+  }
+
+  function weldTriangles(positions, indices) {
+    const map = new Map();
+    const remap = new Array(positions.length / 3);
+    const unique = [];
+    for (let i = 0; i < positions.length; i += 3) {
+      const x = positions[i];
+      const y = positions[i + 1];
+      const z = positions[i + 2];
+      const key = Math.round(x * 1000) + ',' + Math.round(y * 1000) + ',' + Math.round(z * 1000);
+      let id = map.get(key);
+      if (id == null) {
+        id = unique.length / 3;
+        map.set(key, id);
+        unique.push(x, y, z);
+      }
+      remap[i / 3] = id;
+    }
+    const tris = [];
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = remap[indices[i]];
+      const b = remap[indices[i + 1]];
+      const c = remap[indices[i + 2]];
+      if (a !== b && b !== c && a !== c) tris.push(a, b, c);
+    }
+    if (tris.length < 3) return null;
+    return { positions: new Float32Array(unique), indices: new Uint32Array(tris) };
+  }
+
+  function displayTriangles(part) {
+    const solid = buildLocal(part);
+    if (solid && solid.indices && solid.indices.length >= 3) {
+      return { positions: solid.positions, indices: solid.indices, solid: true };
+    }
+    if (part && part.shape === 'mesh' && part.mesh && part.mesh.positions && part.mesh.positions.length >= 9) {
+      const raw = scaledMesh(part);
+      if (raw.indices.length >= 3) return { positions: raw.positions, indices: raw.indices, solid: false };
+    }
+    return null;
+  }
+
+  function worldBounds(part) {
+    const mesh = displayTriangles(part);
+    if (!mesh) return null;
+    let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    const pos = mesh.positions;
+    const idx = mesh.indices;
+    for (let i = 0; i < idx.length; i++) {
+      const vi = idx[i] * 3;
+      const point = localToWorld(part, pos[vi], pos[vi + 1], pos[vi + 2]);
+      minX = Math.min(minX, point[0]); maxX = Math.max(maxX, point[0]);
+      minY = Math.min(minY, point[1]); maxY = Math.max(maxY, point[1]);
+      minZ = Math.min(minZ, point[2]); maxZ = Math.max(maxZ, point[2]);
+    }
+    return {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      triangles: idx.length / 3,
+      solid: !!mesh.solid,
+    };
+  }
+
   function baseSolid(part, Manifold, track) {
     const w = part.w;
     const h = part.h;
     const d = part.d;
     if (part.shape === 'mesh' && part.mesh && part.mesh.positions && part.mesh.positions.length >= 9) {
-      const src = part.mesh.positions;
-      const sx = part.base && part.base.w ? w / part.base.w : 1;
-      const sy = part.base && part.base.h ? h / part.base.h : 1;
-      const sz = part.base && part.base.d ? d / part.base.d : 1;
-      const positions = new Float32Array(src.length);
-      for (let i = 0; i < src.length; i += 3) {
-        positions[i] = src[i] * sx;
-        positions[i + 1] = src[i + 1] * sy;
-        positions[i + 2] = src[i + 2] * sz;
-      }
-      let indices = part.mesh.indices;
-      if (!indices || !indices.length) {
-        indices = new Uint32Array(positions.length / 3);
-        for (let i = 0; i < indices.length; i++) indices[i] = i;
-      }
-      const mesh = new wasmApi().Mesh({
+      const raw = scaledMesh(part);
+      const welded = weldTriangles(raw.positions, raw.indices);
+      if (!welded || welded.indices.length < 3) return null;
+      const Mesh = wasmApi().Mesh;
+      const mesh = new Mesh({
         numProp: 3,
-        vertProperties: positions,
-        triVerts: indices instanceof Uint32Array ? indices : new Uint32Array(indices),
+        vertProperties: welded.positions,
+        triVerts: welded.indices,
       });
       return track.keep(Manifold.ofMesh(mesh));
     }
@@ -786,9 +858,13 @@
     const track = bucket();
     try {
       let acc = null;
-      parts.forEach((part) => {
+      for (let n = 0; n < parts.length; n++) {
+        const part = parts[n];
         const local = buildLocal(part);
-        if (!local) return;
+        if (!local) {
+          root.SnapPartMeshError = (part.name || 'A part') + ' is not a closed solid, so the pieces were not combined.';
+          return null;
+        }
         const positions = new Float32Array(local.positions.length);
         for (let i = 0; i < local.positions.length; i += 3) {
           const world = localToWorld(part, local.positions[i], local.positions[i + 1], local.positions[i + 2]);
@@ -803,7 +879,7 @@
         });
         const solid = track.keep(Manifold.ofMesh(mesh));
         acc = acc ? track.keep(acc.add(solid)) : solid;
-      });
+      }
       if (!acc || acc.isEmpty()) return null;
       return meshPartFromSolid(acc, 'Merged Solid', 0x60a5fa, { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, dropToBed: false });
     } catch (err) {
@@ -1091,6 +1167,8 @@
     mergeParts,
     placeDrag,
     parseFile,
+    displayTriangles,
+    worldBounds,
     worldToLocal,
     rotateXYZ,
     clearCache() { cache.clear(); },

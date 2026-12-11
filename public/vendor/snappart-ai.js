@@ -24,6 +24,14 @@
     return left + right;
   }
 
+  function normalizeBase(preset, baseUrl) {
+    let value = String(baseUrl || '').trim();
+    if (!value) value = preset && preset.baseUrl ? preset.baseUrl : '';
+    value = value.replace(/\/+$/, '');
+    if (preset && preset.kind === 'ollama') value = value.replace(/\/v1$/i, '');
+    return value;
+  }
+
   function parseOps(text) {
     if (!text) return null;
     let raw = String(text).trim();
@@ -60,8 +68,10 @@
       return 'The request to ' + label + ' timed out. Check the URL and try again.';
     }
     if (!res.status) {
+      const detail = res.error ? String(res.error) : '';
       let msg = "Couldn't reach " + label + (baseUrl ? ' at ' + baseUrl : '') + '.';
-      if (kind === 'ollama') msg += ' Start Ollama, or check that the URL is correct.';
+      if (detail) msg += ' ' + detail;
+      else if (kind === 'ollama') msg += ' Start Ollama, or check that the URL is correct.';
       if (!desktop) msg += ' In a browser, this provider may block cross-origin calls. The desktop app sends the request itself.';
       return msg;
     }
@@ -89,8 +99,9 @@
 
   async function listModels(opts) {
     const preset = opts.preset;
-    const base = opts.baseUrl;
-    const headers = authHeaders(preset.kind, opts.apiKey, opts.desktop);
+    const base = normalizeBase(preset, opts.baseUrl);
+    const key = preset.needsKey ? opts.apiKey : (opts.apiKey || '');
+    const headers = authHeaders(preset.kind, preset.kind === 'ollama' ? '' : key, opts.desktop);
     delete headers['Content-Type'];
     let url;
     if (preset.kind === 'ollama') url = joinUrl(base, '/api/tags');
@@ -102,7 +113,7 @@
     }
     let data;
     try { data = JSON.parse(res.text || '{}'); } catch (err) {
-      return { ok: false, message: preset.label + ' did not return a model list.', models: [] };
+      return { ok: false, message: preset.label + ' model list was not valid JSON.', models: [] };
     }
     let models = [];
     if (preset.kind === 'ollama') models = (data.models || []).map((item) => item.name).filter(Boolean);
@@ -145,19 +156,23 @@
   }
 
   function ollamaBody(model, system, prompt, image) {
+    const user = image ? prompt + '\n[image attached]' : prompt;
     const body = {
       model,
-      prompt: system + '\nUser instruction: "' + prompt + '"',
-      format: 'json',
       stream: false,
+      format: 'json',
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
     };
-    if (image) body.images = [image.base64];
+    if (image) body.messages[1].images = [image.base64];
     return body;
   }
 
   function readContent(kind, data) {
     if (!data) return '';
-    if (kind === 'ollama') return data.response || '';
+    if (kind === 'ollama') return (data.message && data.message.content) || data.response || '';
     if (kind === 'anthropic') {
       const blocks = data.content || [];
       return blocks.map((block) => block.text || '').join('\n');
@@ -183,7 +198,7 @@
 
   async function complete(opts) {
     const preset = opts.preset;
-    const base = (opts.baseUrl || '').trim();
+    const base = normalizeBase(preset, opts.baseUrl);
     if (!base) return { ok: false, message: 'Enter a base URL for ' + preset.label + '.' };
     if (preset.needsKey && !opts.apiKey) return { ok: false, message: preset.label + ' needs an API key.' };
     if (!opts.model) return { ok: false, message: 'Enter a model name, or use Fetch models.' };
@@ -192,7 +207,8 @@
     let res;
     let data;
     if (preset.kind === 'ollama') {
-      res = await postJSON(opts, joinUrl(base, '/api/generate'), ollamaBody(opts.model, opts.system, userPrompt, opts.image));
+      const chatOpts = Object.assign({}, opts, { apiKey: '' });
+      res = await postJSON(chatOpts, joinUrl(base, '/api/chat'), ollamaBody(opts.model, opts.system, userPrompt, opts.image));
     } else if (preset.kind === 'anthropic') {
       res = await postJSON(opts, joinUrl(base, '/v1/messages'), anthropicBody(opts.model, opts.system, userPrompt, opts.image));
     } else {
@@ -230,6 +246,7 @@
   root.SnapPartAI = {
     PRESETS,
     presetById,
+    normalizeBase,
     listModels,
     complete,
     explain,

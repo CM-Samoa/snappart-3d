@@ -197,6 +197,26 @@ if (!modelXml.includes('unit="millimeter"')) throw new Error('3mf unit');
 const rels = globalThis.fflate.strFromU8(unzipped['_rels/.rels']);
 if (!rels.includes('http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel')) throw new Error('3mf relationship');
 
+const pieces3 = [
+  part({ name: 'A', x: 0, y: 0, z: 0, w: 30, h: 10, d: 20 }),
+  part({ name: 'B', x: 40, y: 0, z: 10, w: 16, h: 24, d: 16, ry: 35, rz: 20 }),
+  part({ name: 'C', x: -25, y: 8, z: -30, w: 12, h: 12, d: 40, rx: 90, rz: 15 }),
+];
+const before = pieces3.map((item) => api.worldBounds(item));
+const fused = api.mergeParts(pieces3);
+if (!fused || fused.shape !== 'mesh') throw new Error('rotated merge failed ' + globalThis.SnapPartMeshError);
+const fusedBox = api.worldBounds(fused);
+if (!fusedBox || fusedBox.triangles <= 12) throw new Error('merged solid collapsed');
+before.forEach((item, index) => {
+  if (fusedBox.min[0] > item.min[0] + 0.8 || fusedBox.max[0] < item.max[0] - 0.8) throw new Error('merge dropped x of part ' + index);
+  if (fusedBox.min[1] > item.min[1] + 0.8 || fusedBox.max[1] < item.max[1] - 0.8) throw new Error('merge dropped y of part ' + index);
+  if (fusedBox.min[2] > item.min[2] + 0.8 || fusedBox.max[2] < item.max[2] - 0.8) throw new Error('merge dropped z of part ' + index);
+});
+const fusedStl = api.exportSTL([fused]);
+const fused3mf = api.export3MF([fused]);
+if (!fusedStl || fusedStl.length < 200) throw new Error('merged stl missing');
+if (!fused3mf || fused3mf[0] !== 0x50) throw new Error('merged 3mf missing');
+
 console.log('mesh checks passed', {
   box: boxStats.tris,
   hole: holeStats.tris,

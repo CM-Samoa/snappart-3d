@@ -9,6 +9,8 @@
     "allow-key-get",
     "allow-key-clear",
     "allow-boot-report",
+    "allow-http-request",
+    "allow-packaged-test-config",
     "dialog:allow-open",
     "dialog:allow-save",
     "fs:allow-read-file",

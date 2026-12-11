@@ -16,20 +16,38 @@ BIN="$APP/Contents/MacOS/snappart-3d"
 if [[ ! -x "$BIN" ]]; then
   BIN=$(find "$APP/Contents/MacOS" -type f ! -name '*.dylib' | head -1)
 fi
+FIX="$HOME/snappart-fixtures"
+rm -rf "$FIX"
+mkdir -p "$FIX"
+cp tests/fixtures/* "$FIX/"
+node tests/ollama-mock.mjs >/tmp/snappart-ollama-mock.log 2>&1 &
+MOCK_PID=$!
+for _ in $(seq 1 50); do
+  if curl -sf http://127.0.0.1:18114/api/tags >/dev/null; then break; fi
+  sleep 0.1
+done
+export SNAPPART_FIXTURES="$FIX"
+export SNAPPART_OLLAMA_URL="http://127.0.0.1:18114/v1/"
 echo "Launching $BIN"
-SNAPPART_BOOT_LOG="$LOG" "$BIN" >/tmp/snappart-stdout.log 2>/tmp/snappart-stderr.log &
+SNAPPART_BOOT_LOG="$LOG" SNAPPART_FIXTURES="$FIX" SNAPPART_OLLAMA_URL="http://127.0.0.1:18114/v1/" "$BIN" >/tmp/snappart-stdout.log 2>/tmp/snappart-stderr.log &
 PID=$!
 cleanup() {
   kill "$PID" >/dev/null 2>&1 || true
   wait "$PID" >/dev/null 2>&1 || true
+  kill "$MOCK_PID" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 ready=0
-for _ in $(seq 1 60); do
-  if [[ -f "$LOG" ]] && grep -q $'^ready\t' "$LOG"; then
+for _ in $(seq 1 90); do
+  if [[ -f "$LOG" ]] && grep -q $'^ready\t' "$LOG" && grep -q 'packaged checks passed' "$LOG"; then
     ready=1
     break
+  fi
+  if [[ -f "$LOG" ]] && grep -q $'^error\t' "$LOG"; then
+    echo "The packaged checks reported an error"
+    cat "$LOG" || true
+    exit 1
   fi
   if ! kill -0 "$PID" >/dev/null 2>&1; then
     echo "The app exited before it reported ready"
@@ -46,6 +64,12 @@ done
 
 echo "---- boot log ----"
 cat "$LOG" 2>/dev/null || true
+for need in 'import-ok cylinder-binary.stl' 'import-ok cylinder-ascii.stl' 'import-ok wedge.obj' 'import-ok plate.3mf' 'merge-ok' 'ollama-ok' 'gemma4:12b' 'packaged checks passed'; do
+  if ! grep -q "$need" "$LOG"; then
+    echo "Missing packaged check result: $need"
+    exit 1
+  fi
+done
 if [[ "$ready" -ne 1 ]]; then
   echo "The packaged app did not report that the toolbar and bed were ready"
   exit 1

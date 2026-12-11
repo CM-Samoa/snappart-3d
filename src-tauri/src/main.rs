@@ -98,12 +98,116 @@ fn boot_report(kind: String, message: String) -> Result<(), String> {
     writeln!(file, "{line_kind}\t{flat}").map_err(|_| "Could not write the boot log.".to_string())
 }
 
+#[derive(serde::Serialize)]
+struct HttpReply {
+    ok: bool,
+    status: u16,
+    text: String,
+    error: String,
+}
+
+fn http_error_text(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut source = std::error::Error::source(err);
+    let mut guard = 0;
+    while let Some(inner) = source {
+        if guard > 6 {
+            break;
+        }
+        parts.push(inner.to_string());
+        source = std::error::Error::source(inner);
+        guard += 1;
+    }
+    let mut text = parts.join(": ");
+    if text.len() > 500 {
+        text.truncate(500);
+    }
+    text
+}
+
+#[tauri::command]
+async fn http_request(
+    method: String,
+    url: String,
+    headers: std::collections::HashMap<String, String>,
+    body: Option<String>,
+) -> Result<HttpReply, String> {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "That URL is not valid.".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Only http and https URLs are allowed.".to_string());
+    }
+    let verb = match method.to_ascii_uppercase().as_str() {
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => reqwest::Method::GET,
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|err| http_error_text(&err))?;
+    let mut request = client.request(verb, parsed);
+    for (name, value) in headers {
+        if name.is_empty() || name.len() > 80 || value.len() > 8192 {
+            continue;
+        }
+        request = request.header(name, value);
+    }
+    if let Some(payload) = body {
+        request = request.body(payload);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap_or_default();
+            let mut clipped = text;
+            if clipped.len() > 4_000_000 {
+                clipped.truncate(4_000_000);
+            }
+            Ok(HttpReply {
+                ok: (200..300).contains(&status),
+                status,
+                text: clipped,
+                error: String::new(),
+            })
+        }
+        Err(err) => Ok(HttpReply {
+            ok: false,
+            status: 0,
+            text: String::new(),
+            error: http_error_text(&err),
+        }),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PackagedTestConfig {
+    fixtures: String,
+    ollama: String,
+}
+
+#[tauri::command]
+fn packaged_test_config() -> PackagedTestConfig {
+    PackagedTestConfig {
+        fixtures: std::env::var("SNAPPART_FIXTURES").unwrap_or_default(),
+        ollama: std::env::var("SNAPPART_OLLAMA_URL").unwrap_or_default(),
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_http::init())
-        .invoke_handler(tauri::generate_handler![key_set, key_get, key_clear, boot_report])
+        .invoke_handler(tauri::generate_handler![
+            key_set,
+            key_get,
+            key_clear,
+            boot_report,
+            http_request,
+            packaged_test_config
+        ])
         .run(tauri::generate_context!())
         .expect("error while running SnapPart 3D");
 }

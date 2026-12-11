@@ -6,6 +6,8 @@ fn main() {
                 "key_get",
                 "key_clear",
                 "boot_report",
+                "http_request",
+                "packaged_test_config",
             ]),
         ),
     )

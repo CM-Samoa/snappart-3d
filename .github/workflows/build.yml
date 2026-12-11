@@ -130,7 +130,9 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
           releaseBody: |
-            SnapPart 3D 0.1.1. Version 0.1.0 opened a blank window because the packaged content-security policy blocked the in-browser script compiler. This build compiles the interface ahead of time.
+            SnapPart 3D 0.1.2. Imported STL, 3MF, and OBJ files stay the real mesh. Ollama does not ask for an API key and lists models from the local server. Combine keeps each part's place and rotation in one solid.
+
+            Version 0.1.1 imported files as blocks, could not list Ollama models, and collapsed Combine. Version 0.1.0 opened a blank window.
 
             The build plate starts empty. Import reads binary and ASCII STL, 3MF (including several objects, components, transforms, and units), and OBJ. Export writes millimeter Z-up STL and a 3MF package that includes holes, pockets, shells, and edge breaks in the mesh.
 
@@ -140,7 +142,7 @@ jobs:
 
             Windows SmartScreen: if you see More info, choose Run anyway. If the only choice is Don't run, unblock the download and open it again:
 
-            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.1_x64-setup.exe"`
+            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.2_x64-setup.exe"`
 
             Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
 
