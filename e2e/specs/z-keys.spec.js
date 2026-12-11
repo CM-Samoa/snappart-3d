@@ -47,10 +47,14 @@ describe('SnapPart 3D shortcuts and history', () => {
       await el.click();
     }
 
+    async function partCount() {
+      return browser.execute(() => window.SnapPartApp.partCount());
+    }
+
     async function waitCount(count) {
-      await browser.waitUntil(async () => browser.execute(() => window.SnapPartApp.partCount()) === count, {
+      await browser.waitUntil(async () => (await partCount()) === count, {
         timeout: 20000,
-        timeoutMsg: 'expected ' + count + ' parts',
+        timeoutMsg: 'expected ' + count + ' parts, saw ' + (await partCount()),
       });
     }
 
@@ -191,7 +195,7 @@ describe('SnapPart 3D shortcuts and history', () => {
     await chord(['Control', 'b']);
     const bound = await $('[data-testid="bind-duplicate"]').getText();
     if (bound.indexOf('Ctrl+B') < 0) throw new Error('duplicate was not rebound: ' + bound);
-    await $('button=✕').click();
+    await $('[data-testid="shortcut-settings"] button=✕').click();
     await browser.execute(() => location.reload());
     await browser.waitUntil(async () => browser.execute(() => !!(window.SnapPartApp && window.SnapPartApp.ready && window.SnapPartApp.ready())), {
       timeout: 60000,
