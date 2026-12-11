@@ -234,15 +234,13 @@ describe('SnapPart 3D packaged app', () => {
     }
     await shot('after-combine');
 
-    const stlPath = path.join(outDir, 'plate.stl');
-    const mfPath = path.join(outDir, 'plate.3mf');
+    const stlPath = path.join(outDir, 'SnapPart3D_Model.stl');
+    const mfPath = path.join(outDir, 'SnapPart3D_Plate.3mf');
     const importPath = path.join(fixtureDir, 'cylinder-binary.stl');
     await browser.execute((chosenImport, chosenStl, chosen3mf) => {
       window.__snappartTestDialog = {
         enabled: true,
         importPath: chosenImport,
-        exportStl: chosenStl,
-        export3mf: chosen3mf,
       };
     }, importPath, stlPath, mfPath);
     await clickId('tool-add');

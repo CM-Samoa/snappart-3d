@@ -187,12 +187,118 @@ struct PackagedTestConfig {
     ollama: String,
 }
 
+// The one path the person picked in the save dialog. write_export may only write
+// there, once. The page cannot name a path of its own, so a compromised page
+// cannot overwrite arbitrary files.
+#[derive(Default)]
+struct SaveGrant {
+    path: std::sync::Mutex<Option<std::path::PathBuf>>,
+}
+
+// CI-only: `--snappart-test-export-dir <dir>` lets the packaged-app test finish a
+// save when its helper cancels the real dialog after taking a screenshot of it.
+// It only applies when the dialog was cancelled, and it only writes inside <dir>.
+fn test_export_dir() -> Option<std::path::PathBuf> {
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if arg == "--snappart-test-export-dir" {
+            return args.next().map(std::path::PathBuf::from);
+        }
+    }
+    None
+}
+
+fn plain_file_name(name: &str) -> String {
+    let last = name.rsplit(|ch: char| ch == '/' || ch == '\\').next().unwrap_or("");
+    let cleaned: String = last
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '.' || *ch == '_' || *ch == '-' || *ch == ' ')
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').to_string();
+    if trimmed.is_empty() {
+        "SnapPart3D_Export".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
 #[tauri::command]
-fn write_export(path: String, bytes: Vec<u8>) -> Result<(), String> {
-    if path.trim().is_empty() || bytes.is_empty() || bytes.len() > 200_000_000 {
+async fn pick_export_path(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SaveGrant>,
+    default_name: String,
+    filter_name: String,
+    extensions: Vec<String>,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let allowed: Vec<String> = extensions
+        .iter()
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(|ch| ch.is_ascii_alphanumeric()))
+        .collect();
+    if allowed.is_empty() {
+        return Err("Could not open the save dialog.".to_string());
+    }
+    let name = plain_file_name(&default_name);
+    let dialog_name = name.clone();
+    let dialog_exts = allowed.clone();
+    let dialog_app = app.clone();
+    let label = if filter_name.trim().is_empty() { "Files".to_string() } else { filter_name };
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let refs: Vec<&str> = dialog_exts.iter().map(|ext| ext.as_str()).collect();
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("SnapPart Export")
+            .set_file_name(dialog_name)
+            .add_filter(label, &refs)
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|_| "The save dialog failed.".to_string())?;
+
+    let chosen: Option<std::path::PathBuf> = match picked {
+        Some(file) => Some(file.into_path().map_err(|_| "That location can't be used.".to_string())?),
+        None => test_export_dir().map(|dir| dir.join(&name)),
+    };
+    let Some(mut path) = chosen else {
+        return Ok(None);
+    };
+    let current = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if current.is_empty() {
+        path.set_extension(&allowed[0]);
+    } else if !allowed.contains(&current) {
+        return Err(format!("Save this file as .{}.", allowed[0]));
+    }
+    if path.file_name().is_none() {
+        return Err("That location can't be used.".to_string());
+    }
+    let mut grant = state.path.lock().map_err(|_| "Could not prepare the file.".to_string())?;
+    *grant = Some(path.clone());
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+// The file bytes arrive as the raw request body, not a JSON number array, so a
+// large export does not balloon into megabytes of text on the way in.
+#[tauri::command]
+fn write_export(state: tauri::State<'_, SaveGrant>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let target = {
+        let mut grant = state.path.lock().map_err(|_| "Could not write the file.".to_string())?;
+        grant.take()
+    };
+    let Some(target) = target else {
+        return Err("Choose where to save the file first.".to_string());
+    };
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Could not write the file.".to_string());
+    };
+    if bytes.is_empty() || bytes.len() > 200_000_000 {
         return Err("Could not write the file.".to_string());
     }
-    let target = std::path::PathBuf::from(&path);
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|_| "Could not create the destination folder.".to_string())?;
@@ -213,7 +319,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_http::init())
+        .manage(SaveGrant::default())
         .invoke_handler(tauri::generate_handler![
             key_set,
             key_get,
@@ -221,6 +327,7 @@ fn main() {
             boot_report,
             http_request,
             packaged_test_config,
+            pick_export_path,
             write_export
         ])
         .run(tauri::generate_context!())

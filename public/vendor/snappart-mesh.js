@@ -1277,9 +1277,10 @@
   // Find the plate position closest to the centre where a footprint of the given
   // size does not overlap anything already on the plate. Falls back to the centre
   // when the plate is full, so an import is never lost.
-  function freeSpot(width, depth, bed, existing) {
+  function freeSpot(width, depth, bed, existing, target) {
+    const goal = target || { x: 0, z: 0 };
     const parts = (existing || []).filter((part) => part && part.w > 0 && part.d > 0);
-    if (!parts.length) return { x: 0, z: 0, moved: false };
+    if (!parts.length) return { x: goal.x, z: goal.z, moved: false };
     const boxes = parts.map(footprintOf);
     const gap = 3;
     const halfW = (bed.w || 220) / 2;
@@ -1292,20 +1293,20 @@
       }
       return true;
     };
-    if (free(0, 0)) return { x: 0, z: 0, moved: false };
+    if (free(goal.x, goal.z)) return { x: goal.x, z: goal.z, moved: false };
     const step = 5;
     let best = null;
     let bestDist = Infinity;
     for (let x = -halfW; x <= halfW; x += step) {
       for (let z = -halfD; z <= halfD; z += step) {
-        const dist = x * x + z * z;
+        const dist = (x - goal.x) * (x - goal.x) + (z - goal.z) * (z - goal.z);
         if (dist < bestDist && free(x, z)) {
           best = { x, z };
           bestDist = dist;
         }
       }
     }
-    return best ? { x: best.x, z: best.z, moved: true } : { x: 0, z: 0, moved: false };
+    return best ? { x: best.x, z: best.z, moved: true } : { x: goal.x, z: goal.z, moved: false };
   }
 
   function placeOnBed(objects, bed, existing) {
@@ -1456,6 +1457,7 @@
     placeDrag,
     surfaceY,
     parseFile,
+    findFreeSpot: freeSpot,
     takeExportWarning,
     displayTriangles,
     worldBounds,

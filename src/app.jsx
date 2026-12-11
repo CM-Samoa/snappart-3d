@@ -1446,7 +1446,7 @@
         }
         gizmoHandlesRef.current = [];
 
-        parts.forEach(part => {
+        parts.forEach((part, partOrder) => {
           const group = new THREE.Group();
           group.userData.partId = part.id;
           const isSelected = selectedIds.includes(part.id);
@@ -1458,6 +1458,12 @@
             transparent: xrayMode,
             opacity: xrayMode ? 0.36 : 1.0,
             depthWrite: !xrayMode,
+            // Parts that share a face (stacked, or deliberately overlapped) would
+            // fight over it frame to frame. A tiny depth nudge per part makes the
+            // later part win every time, so the face is steady instead of striped.
+            polygonOffset: true,
+            polygonOffsetFactor: 0,
+            polygonOffsetUnits: -(partOrder + 1),
             emissive: isSelected ? new THREE.Color(0x0c4a6e) : new THREE.Color(0x000000),
             emissiveIntensity: isSelected ? 0.55 : 0
           });
@@ -2470,6 +2476,21 @@
         const names = { box: 'Solid Block', cylinder: 'Cylinder', tube: 'Hollow Sleeve', bracket: 'L-Bracket' };
         pushUndo('Add ' + (names[shape] || 'part'), '+');
         const colors = [0x38bdf8, 0x818cf8, 0x34d399, 0xf472b6, 0xfbbf24];
+        // New shapes used to cycle through three fixed spots, so the fourth one
+        // landed exactly on the first. Identical boxes on the same spot share every
+        // face, and the graphics card draws those faces as flickering stripes.
+        // Take the usual spot when it is free, otherwise the nearest free one.
+        let spot;
+        if (customPos) {
+          spot = { x: +customPos.x.toFixed(1), z: +customPos.z.toFixed(1) };
+        } else {
+          const usual = { x: (parts.length % 3 - 1) * 38, z: 52 };
+          const bedNow = PRINTER_BEDS[stateRef.current.bedKey] || PRINTER_BEDS.std;
+          const found = window.SnapPartMesh && window.SnapPartMesh.findFreeSpot
+            ? window.SnapPartMesh.findFreeSpot(dims.w, dims.d, bedNow, parts, usual)
+            : usual;
+          spot = { x: +found.x.toFixed(1), z: +found.z.toFixed(1) };
+        }
         const newPart = {
           id: nextId(),
           name: `${names[shape] || 'Part'} ${idCounterRef.current}`,
@@ -2477,9 +2498,9 @@
           w: dims.w,
           d: dims.d,
           h: dims.h,
-          x: customPos ? +customPos.x.toFixed(1) : (parts.length % 3 - 1) * 38,
+          x: spot.x,
           y: 0,
-          z: customPos ? +customPos.z.toFixed(1) : 52,
+          z: spot.z,
           rx: 0,
           ry: 0,
           rz: 0,
@@ -3535,11 +3556,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               if (!node.isMesh) return;
               const mats = Array.isArray(node.material) ? node.material : [node.material];
               mats.forEach((m) => {
-                if (o.polygonOffset != null) {
-                  m.polygonOffset = !!o.polygonOffset;
-                  m.polygonOffsetFactor = 1;
-                  m.polygonOffsetUnits = 1;
-                }
+                if (o.partOffset != null) m.polygonOffset = !!o.partOffset;
                 if (o.flatShading != null) m.flatShading = !!o.flatShading;
                 m.needsUpdate = true;
               });
@@ -3549,6 +3566,17 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         },
         clearParts: () => { setParts([]); setSelectedIds([]); },
         selectNone: () => setSelectedIds([]),
+        partDepthOffsets: () => {
+          const rootNode = partsGroupRef.current;
+          const out = [];
+          if (!rootNode) return out;
+          rootNode.traverse((node) => {
+            if (!node.isMesh || node.userData.role !== 'part') return;
+            const m = Array.isArray(node.material) ? node.material[0] : node.material;
+            if (m && m.polygonOffset) out.push(m.polygonOffsetUnits);
+          });
+          return out;
+        },
         glStatus: () => glStatus,
         loseContext: () => {
           const ext = glLoseRef.current;

@@ -80,3 +80,35 @@ test('a 3MF with a single-quoted unit attribute is converted to millimetres', as
   expect(result).toHaveLength(1);
   for (const value of result[0]) expect(value).toBeCloseTo(25.4, 0);
 });
+
+test('adding shapes one after another never puts one exactly on top of another', async ({ page }) => {
+  await ready(page);
+  await page.getByTestId('tool-add').click();
+  for (let i = 0; i < 8; i++) {
+    await page.getByTestId('add-shape').click();
+    await page.waitForTimeout(120);
+  }
+  const boxes = await page.evaluate(() => window.SnapPartApp.getParts().map((part) => window.SnapPartMesh.worldBounds(part)));
+  expect(boxes).toHaveLength(8);
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i];
+      const b = boxes[j];
+      const same = [0, 1, 2].every((k) => Math.abs(a.min[k] - b.min[k]) < 0.01 && Math.abs(a.max[k] - b.max[k]) < 0.01);
+      expect(same, 'shapes ' + i + ' and ' + j + ' sit on the same spot').toBe(false);
+      const overlap = a.min[0] < b.max[0] && a.max[0] > b.min[0] && a.min[2] < b.max[2] && a.max[2] > b.min[2];
+      expect(overlap, 'shapes ' + i + ' and ' + j + ' overlap').toBe(false);
+    }
+  }
+});
+
+test('each part gets its own depth offset so shared faces do not flicker', async ({ page }) => {
+  await ready(page);
+  await page.evaluate(() => window.SnapPartApp.seedParts([
+    { name: 'A', shape: 'box', w: 20, d: 20, h: 10, x: 0, z: 0 },
+    { name: 'B', shape: 'box', w: 20, d: 20, h: 10, x: 0, z: 0 },
+  ]));
+  const offsets = await page.evaluate(() => window.SnapPartApp.partDepthOffsets());
+  expect(offsets).toHaveLength(2);
+  expect(offsets[1]).toBeLessThan(offsets[0]);
+});

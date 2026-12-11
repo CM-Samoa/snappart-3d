@@ -11,6 +11,9 @@ const exeName = process.platform === 'win32' ? 'snappart-3d.exe' : 'snappart-3d'
 const application = path.join(root, 'src-tauri', 'target', 'release', exeName);
 const driverName = process.platform === 'win32' ? 'tauri-driver.exe' : 'tauri-driver';
 const driverBin = path.join(os.homedir(), '.cargo', 'bin', driverName);
+// The app only honours this when the save dialog is cancelled. The test helper
+// cancels the real dialog after screenshotting it, and the file still lands here.
+const exportDir = path.join(os.homedir(), 'snappart-export');
 
 let tauriDriver;
 let closed = false;
@@ -30,7 +33,7 @@ export const config = {
   capabilities: [
     {
       maxInstances: 1,
-      'tauri:options': { application },
+      'tauri:options': { application, args: ['--snappart-test-export-dir', exportDir] },
     },
   ],
   logLevel: 'info',

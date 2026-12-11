@@ -78,21 +78,8 @@ describe('SnapPart 3D face striping', () => {
     const gpu = await browser.execute(() => window.SnapPartApp.gpuInfo());
     console.log('STRIPE-GPU ' + JSON.stringify(gpu));
 
-    async function scene(lift) {
-      await browser.execute(() => window.SnapPartApp.clearParts());
-      await browser.pause(300);
-      await browser.execute((y) => window.SnapPartApp.seedParts([
-        { name: 'A', shape: 'box', w: 40, d: 30, h: 20, x: -10, z: 0, y },
-        { name: 'B', shape: 'box', w: 30, d: 40, h: 14, x: 12, z: 6, y },
-      ]), lift);
-      await browser.execute(() => window.SnapPartApp.combineSelected());
-      await browser.waitUntil(() => browser.execute(() => window.SnapPartApp.getParts().some((p) => p.name === 'Merged Solid')), { timeout: 20000 });
-      await browser.execute(() => window.SnapPartApp.selectNone());
+    async function pixelsFor(name) {
       await browser.pause(500);
-    }
-
-    async function measure(name) {
-      await browser.pause(400);
       const file = path.join(dir, name + '.png');
       await browser.saveScreenshot(file);
       const png = readPng(file);
@@ -105,36 +92,103 @@ describe('SnapPart 3D face striping', () => {
       const w = 360;
       const h = 280;
       const box = { x: Math.max(0, cx - w / 2), y: Math.max(0, cy - h / 2), w, h };
-      const stats = stripeScore(png, box);
       const crop = Buffer.alloc(box.w * box.h * 3);
       for (let y = 0; y < box.h; y++) {
         png.pixels.copy(crop, y * box.w * 3, ((box.y + y) * png.width + box.x) * 3, ((box.y + y) * png.width + box.x + box.w) * 3);
       }
       const b64 = encodePng(box.w, box.h, crop).toString('base64');
-      console.log('STRIPE-RESULT ' + name + ' score=' + stats.score.toFixed(3) + ' samples=' + stats.samples);
       for (let i = 0, part = 0; i < b64.length; i += 50000, part++) {
         console.log('STRIPE-PNG ' + name + ' ' + part + ' ' + b64.slice(i, i + 50000));
       }
-      return stats;
+      return { png, box };
     }
 
-    await scene(0);
-    const results = {};
-    results.shadowsOn = await measure('1-shadows-on');
+    // Fraction of the part's pixels that are clearly red or clearly green. Two
+    // coincident boxes, one red and one green, show both colours where the graphics
+    // card cannot decide which face is in front.
+    function colourSplit(shot) {
+      const { png, box } = shot;
+      let red = 0;
+      let green = 0;
+      let total = 0;
+      for (let y = box.y; y < box.y + box.h; y++) {
+        for (let x = box.x; x < box.x + box.w; x++) {
+          const i = (y * png.width + x) * 3;
+          const r = png.pixels[i];
+          const g = png.pixels[i + 1];
+          const b = png.pixels[i + 2];
+          if (r + g + b < 120) continue;
+          total += 1;
+          if (r > g + 50 && r > b + 50) red += 1;
+          else if (g > r + 50 && g > b + 50) green += 1;
+        }
+      }
+      return { red: total ? red / total : 0, green: total ? green / total : 0, total };
+    }
+
+    // 1. The real user flow that the packaged test follows: add shapes one after
+    //    another. Count the parts that sit exactly on top of another part.
+    await browser.execute(() => window.SnapPartApp.clearParts());
+    await browser.pause(300);
+    await browser.execute(() => document.querySelector('[data-testid="tool-add"]').click());
+    for (let i = 0; i < 6; i++) {
+      await browser.execute(() => document.querySelector('[data-testid="add-shape"]').click());
+      await browser.pause(250);
+    }
+    const flow = await browser.execute(() => {
+      const parts = window.SnapPartApp.getParts();
+      const boxes = parts.map((part) => window.SnapPartMesh.worldBounds(part));
+      let identical = 0;
+      let overlapping = 0;
+      for (let i = 0; i < parts.length; i++) {
+        for (let j = i + 1; j < parts.length; j++) {
+          const a = boxes[i];
+          const b = boxes[j];
+          const same = [0, 1, 2].every((k) => Math.abs(a.min[k] - b.min[k]) < 0.01 && Math.abs(a.max[k] - b.max[k]) < 0.01);
+          if (same) identical += 1;
+          if (a.min[0] < b.max[0] && a.max[0] > b.min[0] && a.min[2] < b.max[2] && a.max[2] > b.min[2]) overlapping += 1;
+        }
+      }
+      return { parts: parts.length, identical, overlapping, spots: parts.map((p) => [p.x, p.z]) };
+    });
+    console.log('STRIPE-FLOW ' + JSON.stringify(flow));
+
+    // 2. Force the worst case: two same-size boxes on the same spot, red and green.
+    async function twin(partOffset) {
+      await browser.execute(() => window.SnapPartApp.clearParts());
+      await browser.pause(300);
+      await browser.execute(() => window.SnapPartApp.seedParts([
+        { name: 'Red', shape: 'box', w: 40, d: 30, h: 20, x: 0, z: 0, color: 0xff0000 },
+        { name: 'Green', shape: 'box', w: 40, d: 30, h: 20, x: 0, z: 0, color: 0x00ff00 },
+      ]));
+      await browser.execute(() => window.SnapPartApp.selectNone());
+      await browser.pause(300);
+      await browser.execute((on) => window.SnapPartApp.renderDebug({ shadows: true, partOffset: on }), partOffset);
+      const name = partOffset ? '3-twin-boxes-with-fix' : '2-twin-boxes-no-offset';
+      const split = colourSplit(await pixelsFor(name));
+      console.log('STRIPE-RESULT ' + name + ' red=' + split.red.toFixed(4) + ' green=' + split.green.toFixed(4) + ' pixels=' + split.total);
+      return split;
+    }
+    const without = await twin(false);
+    const withFix = await twin(true);
+
+    // 3. A single merged part, shadows on and off, for the record.
+    await browser.execute(() => window.SnapPartApp.clearParts());
+    await browser.pause(300);
+    await browser.execute(() => window.SnapPartApp.seedParts([
+      { name: 'A', shape: 'box', w: 40, d: 30, h: 20, x: -10, z: 0 },
+      { name: 'B', shape: 'box', w: 30, d: 40, h: 14, x: 12, z: 6 },
+    ]));
+    await browser.execute(() => window.SnapPartApp.combineSelected());
+    await browser.waitUntil(() => browser.execute(() => window.SnapPartApp.getParts().some((p) => p.name === 'Merged Solid')), { timeout: 20000 });
+    await browser.execute(() => window.SnapPartApp.selectNone());
+    await pixelsFor('4-merged-part-shadows-on');
     await browser.execute(() => window.SnapPartApp.renderDebug({ shadows: false }));
-    results.shadowsOff = await measure('2-shadows-off');
-    await browser.execute(() => window.SnapPartApp.renderDebug({ shadows: true, bias: 0, normalBias: 0 }));
-    results.noBias = await measure('3-shadows-no-bias');
-    await browser.execute(() => window.SnapPartApp.renderDebug({ shadows: true, bias: -0.0005, normalBias: 0.5, shadowType: 'basic' }));
-    results.basicShadow = await measure('4-basic-shadow-map');
-    await browser.execute(() => window.SnapPartApp.renderDebug({ shadows: true, shadowType: 'pcfsoft', polygonOffset: true }));
-    results.polygonOffset = await measure('5-polygon-offset');
-    await browser.execute(() => window.SnapPartApp.renderDebug({ shadows: true, polygonOffset: false }));
-    await scene(8);
-    await browser.execute(() => window.SnapPartApp.renderDebug({ shadows: true }));
-    results.lifted = await measure('6-lifted-off-plate-shadows-on');
-    await browser.execute(() => window.SnapPartApp.renderDebug({ shadows: false }));
-    results.liftedOff = await measure('7-lifted-off-plate-shadows-off');
-    console.log('STRIPE-SUMMARY ' + JSON.stringify(Object.fromEntries(Object.entries(results).map(([k, v]) => [k, +v.score.toFixed(3)]))));
+    await pixelsFor('5-merged-part-shadows-off');
+
+    console.log('STRIPE-SUMMARY ' + JSON.stringify({ without, withFix, flow }));
+    // The fix must make one box consistently win. Without it both colours show.
+    if (Math.min(withFix.red, withFix.green) > 0.01) throw new Error('twin boxes still fight: ' + JSON.stringify(withFix));
+    if (flow.identical > 0) throw new Error('new shapes were placed exactly on top of each other: ' + JSON.stringify(flow));
   });
 });

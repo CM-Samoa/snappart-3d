@@ -127,12 +127,6 @@
     }
     return await invoke("plugin:dialog|open", { options });
   }
-  async function save(options = {}) {
-    if (typeof options === "object") {
-      Object.freeze(options);
-    }
-    return await invoke("plugin:dialog|save", { options });
-  }
 
   // node_modules/@tauri-apps/api/path.js
   var BaseDirectory;
@@ -169,219 +163,6 @@
     SeekMode2[SeekMode2["Current"] = 1] = "Current";
     SeekMode2[SeekMode2["End"] = 2] = "End";
   })(SeekMode || (SeekMode = {}));
-  function parseFileInfo(r) {
-    return {
-      isFile: r.isFile,
-      isDirectory: r.isDirectory,
-      isSymlink: r.isSymlink,
-      size: r.size,
-      mtime: r.mtime !== null ? new Date(r.mtime) : null,
-      atime: r.atime !== null ? new Date(r.atime) : null,
-      birthtime: r.birthtime !== null ? new Date(r.birthtime) : null,
-      readonly: r.readonly,
-      fileAttributes: r.fileAttributes,
-      dev: r.dev,
-      ino: r.ino,
-      mode: r.mode,
-      nlink: r.nlink,
-      uid: r.uid,
-      gid: r.gid,
-      rdev: r.rdev,
-      blksize: r.blksize,
-      blocks: r.blocks
-    };
-  }
-  function fromBytes(buffer) {
-    const bytes = new Uint8ClampedArray(buffer);
-    const size = bytes.byteLength;
-    let x = 0;
-    for (let i = 0; i < size; i++) {
-      const byte = bytes[i];
-      x *= 256;
-      x += byte;
-    }
-    return x;
-  }
-  var FileHandle = class extends Resource {
-    /**
-     * Reads up to `p.byteLength` bytes into `p`. It resolves to the number of
-     * bytes read (`0` < `n` <= `p.byteLength`) and rejects if any error
-     * encountered. Even if `read()` resolves to `n` < `p.byteLength`, it may
-     * use all of `p` as scratch space during the call. If some data is
-     * available but not `p.byteLength` bytes, `read()` conventionally resolves
-     * to what is available instead of waiting for more.
-     *
-     * When `read()` encounters end-of-file condition, it resolves to EOF
-     * (`null`).
-     *
-     * When `read()` encounters an error, it rejects with an error.
-     *
-     * Callers should always process the `n` > `0` bytes returned before
-     * considering the EOF (`null`). Doing so correctly handles I/O errors that
-     * happen after reading some bytes and also both of the allowed EOF
-     * behaviors.
-     *
-     * @example
-     * ```typescript
-     * import { open, BaseDirectory } from "@tauri-apps/plugin-fs"
-     * // if "$APPCONFIG/foo/bar.txt" contains the text "hello world":
-     * const file = await open("foo/bar.txt", { baseDir: BaseDirectory.AppConfig });
-     * const buf = new Uint8Array(100);
-     * const numberOfBytesRead = await file.read(buf); // 11 bytes
-     * const text = new TextDecoder().decode(buf);  // "hello world"
-     * await file.close();
-     * ```
-     *
-     * @param buffer The buffer the file contents are read into.
-     * @returns A promise resolving to the number of bytes read, or `null` when the end of the file was reached.
-     * @since 2.0.0
-     */
-    async read(buffer) {
-      if (buffer.byteLength === 0) {
-        return 0;
-      }
-      const data = await invoke("plugin:fs|read", {
-        rid: this.rid,
-        len: buffer.byteLength
-      });
-      const nread = fromBytes(data.slice(-8));
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-      buffer.set(bytes.slice(0, bytes.length - 8));
-      return nread === 0 ? null : nread;
-    }
-    /**
-     * Seek sets the offset for the next `read()` or `write()` to offset,
-     * interpreted according to `whence`: `Start` means relative to the
-     * start of the file, `Current` means relative to the current offset,
-     * and `End` means relative to the end. Seek resolves to the new offset
-     * relative to the start of the file.
-     *
-     * Seeking to an offset before the start of the file is an error. Seeking to
-     * any positive offset is legal, but the behavior of subsequent I/O
-     * operations on the underlying object is implementation-dependent.
-     * It returns the number of cursor position.
-     *
-     * @example
-     * ```typescript
-     * import { open, SeekMode, BaseDirectory } from '@tauri-apps/plugin-fs';
-     *
-     * // Given hello.txt pointing to file with "Hello world", which is 11 bytes long:
-     * const file = await open('hello.txt', { read: true, write: true, truncate: true, create: true, baseDir: BaseDirectory.AppLocalData });
-     * await file.write(new TextEncoder().encode("Hello world"));
-     *
-     * // Seek 6 bytes from the start of the file
-     * console.log(await file.seek(6, SeekMode.Start)); // "6"
-     * // Seek 2 more bytes from the current position
-     * console.log(await file.seek(2, SeekMode.Current)); // "8"
-     * // Seek backwards 2 bytes from the end of the file
-     * console.log(await file.seek(-2, SeekMode.End)); // "9" (e.g. 11-2)
-     *
-     * await file.close();
-     * ```
-     *
-     * @param offset The number of bytes the cursor is moved by.
-     * @param whence Defines the position the `offset` is relative to.
-     * @returns A promise resolving to the new cursor position, relative to the start of the file.
-     * @since 2.0.0
-     */
-    async seek(offset, whence) {
-      return await invoke("plugin:fs|seek", {
-        rid: this.rid,
-        offset,
-        whence
-      });
-    }
-    /**
-     * Returns a {@linkcode FileInfo } for this file.
-     *
-     * @example
-     * ```typescript
-     * import { open, BaseDirectory } from '@tauri-apps/plugin-fs';
-     * const file = await open("file.txt", { read: true, baseDir: BaseDirectory.AppLocalData });
-     * const fileInfo = await file.stat();
-     * console.log(fileInfo.isFile); // true
-     * await file.close();
-     * ```
-     *
-     * @returns A promise resolving to the metadata of this file.
-     * @since 2.0.0
-     */
-    async stat() {
-      const res = await invoke("plugin:fs|fstat", {
-        rid: this.rid
-      });
-      return parseFileInfo(res);
-    }
-    /**
-     * Truncates or extends this file, to reach the specified `len`.
-     * If `len` is not specified then the entire file contents are truncated.
-     *
-     * @example
-     * ```typescript
-     * import { open, BaseDirectory } from '@tauri-apps/plugin-fs';
-     *
-     * // truncate the entire file
-     * const file = await open("my_file.txt", { read: true, write: true, create: true, baseDir: BaseDirectory.AppLocalData });
-     * await file.truncate();
-     *
-     * // truncate part of the file
-     * const file = await open("my_file.txt", { read: true, write: true, create: true, baseDir: BaseDirectory.AppLocalData });
-     * await file.write(new TextEncoder().encode("Hello World"));
-     * await file.truncate(7);
-     * const data = new Uint8Array(32);
-     * await file.read(data);
-     * console.log(new TextDecoder().decode(data)); // Hello W
-     * await file.close();
-     * ```
-     *
-     * @param len The length the file is truncated or extended to, in bytes. When not provided the entire file contents are truncated.
-     * @since 2.0.0
-     */
-    async truncate(len) {
-      await invoke("plugin:fs|ftruncate", {
-        rid: this.rid,
-        len
-      });
-    }
-    /**
-     * Writes `data.byteLength` bytes from `data` to the underlying data stream. It
-     * resolves to the number of bytes written from `data` (`0` <= `n` <=
-     * `data.byteLength`) or reject with the error encountered that caused the
-     * write to stop early. `write()` must reject with a non-null error if
-     * would resolve to `n` < `data.byteLength`. `write()` must not modify the
-     * slice data, even temporarily.
-     *
-     * @example
-     * ```typescript
-     * import { open, BaseDirectory } from '@tauri-apps/plugin-fs';
-     * const encoder = new TextEncoder();
-     * const data = encoder.encode("Hello world");
-     * const file = await open("bar.txt", { write: true, baseDir: BaseDirectory.AppLocalData });
-     * const bytesWritten = await file.write(data); // 11
-     * await file.close();
-     * ```
-     *
-     * @param data The bytes written to the file.
-     * @returns A promise resolving to the number of bytes written.
-     * @since 2.0.0
-     */
-    async write(data) {
-      return await invoke("plugin:fs|write", {
-        rid: this.rid,
-        data
-      });
-    }
-  };
-  async function open2(path, options) {
-    if (path instanceof URL && path.protocol !== "file:") {
-      throw new TypeError("Must be a file URL.");
-    }
-    const rid = await invoke("plugin:fs|open", {
-      path: path instanceof URL ? path.toString() : path,
-      options
-    });
-    return new FileHandle(rid);
-  }
   async function readFile(path, options) {
     if (path instanceof URL && path.protocol !== "file:") {
       throw new TypeError("Must be a file URL.");
@@ -391,40 +172,6 @@
       options
     });
     return arr instanceof ArrayBuffer ? new Uint8Array(arr) : Uint8Array.from(arr);
-  }
-  async function writeFile(path, data, options) {
-    if (path instanceof URL && path.protocol !== "file:") {
-      throw new TypeError("Must be a file URL.");
-    }
-    if (data instanceof ReadableStream) {
-      const file = await open2(path, {
-        read: false,
-        create: true,
-        write: true,
-        ...options,
-        // overwrite the previous contents, like when writing a buffer
-        truncate: !options?.append
-      });
-      const reader = data.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done)
-            break;
-          await file.write(value);
-        }
-      } finally {
-        reader.releaseLock();
-        await file.close();
-      }
-    } else {
-      await invoke("plugin:fs|write_file", data, {
-        headers: {
-          path: encodeURIComponent(path instanceof URL ? path.toString() : path),
-          options: JSON.stringify(options)
-        }
-      });
-    }
   }
 
   // src/desktop-entry.js
@@ -497,32 +244,19 @@
     const hook = globalThis.__snappartTestDialog;
     if (!hook || hook.enabled !== true) return "";
     if (kind === "import") return hook.importPath || "";
-    if (kind === "stl") return hook.exportStl || "";
-    if (kind === "3mf") return hook.export3mf || "";
     return "";
   }
   async function saveBytes(defaultName, bytes, filters) {
     if (!isTauri()) return null;
-    const picked = await save({
-      title: "SnapPart Export",
-      defaultPath: defaultName,
-      filters: filters || []
+    const filter = filters && filters[0] || {};
+    const chosen = await invoke("pick_export_path", {
+      defaultName: String(defaultName || "SnapPart3D_Export"),
+      filterName: String(filter.name || "Files"),
+      extensions: Array.isArray(filter.extensions) ? filter.extensions : []
     });
-    const lower = String(defaultName || "").toLowerCase();
-    const fallback = lower.endsWith(".3mf") ? testDialogPath("3mf") : lower.endsWith(".stl") ? testDialogPath("stl") : "";
-    const chosen = picked || fallback;
     if (!chosen) return null;
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    try {
-      await invoke("write_export", { path: chosen, bytes: Array.from(data) });
-    } catch (err) {
-      try {
-        await writeFile(chosen, data);
-      } catch (writeErr) {
-        const message = err && err.message || writeErr && writeErr.message || "Could not write the file.";
-        throw new Error(String(message));
-      }
-    }
+    await invoke("write_export", data);
     return chosen;
   }
   async function openFile() {

@@ -1,5 +1,5 @@
-import { save, open } from '@tauri-apps/plugin-dialog';
-import { writeFile, readFile } from '@tauri-apps/plugin-fs';
+import { open } from '@tauri-apps/plugin-dialog';
+import { readFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
 
 function isTauri() {
@@ -73,37 +73,29 @@ async function testConfig() {
   }
 }
 
+// The packaged-app test can name the file to import. Exports have no page-level
+// bypass: the page cannot choose where a file is written (see pick_export_path).
 function testDialogPath(kind) {
   const hook = globalThis.__snappartTestDialog;
   if (!hook || hook.enabled !== true) return '';
   if (kind === 'import') return hook.importPath || '';
-  if (kind === 'stl') return hook.exportStl || '';
-  if (kind === '3mf') return hook.export3mf || '';
   return '';
 }
 
 async function saveBytes(defaultName, bytes, filters) {
   if (!isTauri()) return null;
-  const picked = await save({
-    title: 'SnapPart Export',
-    defaultPath: defaultName,
-    filters: filters || [],
+  const filter = (filters && filters[0]) || {};
+  // Rust shows the save dialog and remembers the chosen path. write_export can
+  // only write to that path, so the page never passes a path of its own.
+  const chosen = await invoke('pick_export_path', {
+    defaultName: String(defaultName || 'SnapPart3D_Export'),
+    filterName: String(filter.name || 'Files'),
+    extensions: Array.isArray(filter.extensions) ? filter.extensions : [],
   });
-  const lower = String(defaultName || '').toLowerCase();
-  const fallback = lower.endsWith('.3mf') ? testDialogPath('3mf') : lower.endsWith('.stl') ? testDialogPath('stl') : '';
-  const chosen = picked || fallback;
   if (!chosen) return null;
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  try {
-    await invoke('write_export', { path: chosen, bytes: Array.from(data) });
-  } catch (err) {
-    try {
-      await writeFile(chosen, data);
-    } catch (writeErr) {
-      const message = (err && err.message) || (writeErr && writeErr.message) || 'Could not write the file.';
-      throw new Error(String(message));
-    }
-  }
+  // A Uint8Array goes over IPC as the raw request body, not a JSON array of numbers.
+  await invoke('write_export', data);
   return chosen;
 }
 
