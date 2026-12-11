@@ -42,8 +42,15 @@
     } catch (err) {}
   }
 
+  function isResizeObserverNoise(text) {
+    var value = String(text || '');
+    return value.indexOf('ResizeObserver loop limit exceeded') >= 0
+      || value.indexOf('ResizeObserver loop completed with undelivered notifications') >= 0;
+  }
+
   function note(text) {
     var line = String(text);
+    if (isResizeObserverNoise(line)) return;
     errors.push(line);
     show(line);
     report('error', line);
@@ -55,6 +62,7 @@
       note('Failed to load ' + (target.src || target.href));
       return;
     }
+    if (isResizeObserverNoise(event && event.message)) return;
     var message = event.message || 'Script error';
     if (event.filename) message += '\n' + event.filename + ':' + event.lineno + ':' + event.colno;
     if (event.error && event.error.stack) message += '\n' + event.error.stack;
@@ -71,7 +79,8 @@
   console.error = function () {
     var parts = [];
     for (var i = 0; i < arguments.length; i++) parts.push(String(arguments[i]));
-    note(parts.join(' '));
+    var text = parts.join(' ');
+    if (!isResizeObserverNoise(text)) note(text);
     return originalError.apply(console, arguments);
   };
 

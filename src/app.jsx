@@ -707,8 +707,10 @@
               return prev;
             });
           } else if (drag.targetKey === 'aiPanel') {
-            const hit = e && document.elementFromPoint(e.clientX, e.clientY);
-            if (hit && hit.closest && hit.closest('[data-testid="tools-header"]')) setPanelsStacked(true);
+            const dock = document.querySelector('[data-testid="dock"]');
+            const box = dock && dock.getBoundingClientRect();
+            const overDock = !!(box && e && e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom);
+            if (overDock) setPanelsStacked(true);
             setAiPanelPos(prev => {
               let snappedX = prev.x;
               let snappedW = prev.w;
@@ -1009,12 +1011,25 @@
         };
         animate();
 
+        renderer.domElement.style.width = '100%';
+        renderer.domElement.style.height = '100%';
+        let resizeFrame = 0;
+        let lastResizeW = 0;
+        let lastResizeH = 0;
         const handleResize = () => {
-          if (!container.clientWidth || !container.clientHeight) return;
-          camera.aspect = container.clientWidth / container.clientHeight;
-          camera.updateProjectionMatrix();
-          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-          renderer.setSize(container.clientWidth, container.clientHeight);
+          if (resizeFrame) cancelAnimationFrame(resizeFrame);
+          resizeFrame = requestAnimationFrame(() => {
+            resizeFrame = 0;
+            const width = container.clientWidth;
+            const height = container.clientHeight;
+            if (!width || !height || (width === lastResizeW && height === lastResizeH)) return;
+            lastResizeW = width;
+            lastResizeH = height;
+            camera.aspect = width / height;
+            camera.updateProjectionMatrix();
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+            renderer.setSize(width, height, false);
+          });
         };
         handleResize();
         window.addEventListener('resize', handleResize);
@@ -3645,6 +3660,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
 
             {/* 4. MOVABLE, RESIZABLE & DOCKABLE RIGHT CONTEXT INSPECTOR */}
             <aside
+              data-testid="dock"
               style={
                 inspectorLayout.floating
                   ? { left: inspectorLayout.x, top: inspectorLayout.y, width: inspectorLayout.w, height: inspectorLayout.h }
@@ -3657,8 +3673,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               } glass-panel flex flex-col overflow-hidden`}
             >
               <div
+                data-testid="dock-resize"
                 onPointerDown={(e) => startPanelResize(e, 'inspector', 'w', inspectorLayout)}
-                title="Drag edge to resize window width"
+                title="Drag edge to resize the docked panels together"
                 className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-sky-400/50 transition z-40"
               />
 
@@ -3708,7 +3725,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 </div>
               )}
 
-              <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
                 {/* ADD / IMPORT TOOL */}
                 {activeTool === 'add' && (
                   <>
@@ -4487,10 +4504,44 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   </div>
                 </>
               )}
+              {panelsStacked && ollamaOpen && (
+              <div data-testid="ai-docked" className="flex-1 min-h-[140px] border-t border-purple-500/40 flex flex-col overflow-hidden bg-slate-950/40">
+                <div data-testid="ai-panel-header" className="px-3 py-2 border-b border-purple-500/30 flex items-center justify-between shrink-0">
+                  <span className="text-xs font-bold text-purple-200">AI Help</span>
+                  <div className="flex items-center gap-1.5">
+                    <button data-testid="ai-settings-open" onClick={() => setAiSettingsOpen(true)} title="AI provider settings" className="px-1.5 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-[11px] text-white">⚙</button>
+                    <button data-testid="ai-connect" onClick={connectOllama} className="px-2 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-[10px] font-semibold text-white">
+                      {ollamaStatus === 'connected' ? 'Connected' : 'Connect'}
+                    </button>
+                  </div>
+                </div>
+                <div className="p-3 flex-1 overflow-y-auto space-y-2 text-xs min-h-0">
+                  {aiLogs.map((m, idx) => (
+                    <div data-testid="ai-log" key={idx} className={`p-2 rounded-xl ${m.role === 'user' ? 'bg-sky-500/20 text-sky-100 ml-6' : 'bg-slate-900 text-slate-200 mr-4 border border-slate-800'}`}>
+                      {m.text}
+                    </div>
+                  ))}
+                </div>
+                <div className="p-2 border-t border-slate-800 flex gap-1.5 shrink-0">
+                  <input
+                    data-testid="ai-input"
+                    type="text"
+                    value={aiPrompt}
+                    onChange={e => setAiPrompt(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') { e.stopPropagation(); runAiCommand(); } }}
+                    placeholder={primaryPart ? `Modify ${primaryPart.name}...` : 'Select an object first...'}
+                    className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-purple-400"
+                  />
+                  <button data-testid="ai-run" onClick={runAiCommand} disabled={aiBusy} className="px-3 py-1.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-white text-xs font-bold">
+                    Run
+                  </button>
+                </div>
+              </div>
+            )}
             </aside>
 
             {/* CLICK-AND-DRAG MOVABLE & RESIZABLE LOCAL OLLAMA AI DRAWER */}
-            {ollamaOpen && (
+            {ollamaOpen && !panelsStacked && (
               <div
                 style={{ left: aiPanelPos.x, top: aiPanelPos.y, width: aiPanelPos.w, height: aiPanelPos.h }}
                 className="fixed z-30 glass-panel border border-purple-500/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
@@ -4498,11 +4549,11 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 <div
                   onPointerDown={(e) => startPanelDrag(e, 'aiPanel', aiPanelPos.x, aiPanelPos.y, aiPanelPos.w)}
                   data-testid="ai-panel-header"
-                  title="Drag this header onto the tools header to stack the panels."
+                  title="Drag this header onto the tool dock to snap AI Help into the column."
                   className="px-3.5 py-2.5 bg-purple-950/50 border-b border-purple-500/30 flex items-center justify-between cursor-grab active:cursor-grabbing shrink-0"
                 >
                   <span className="text-xs font-bold text-purple-200 flex items-center gap-1.5">
-                    <span className="text-purple-400">⋮⋮</span> AI Co-Pilot
+                    <span data-testid="ai-panel-grip" className="text-purple-400">⋮⋮</span> AI Help
                     <button data-testid="stack-panels" type="button" onClick={() => setPanelsStacked(true)} className="ml-2 px-2 py-0.5 rounded border border-purple-400 text-[10px]">Stack</button>
                   </span>
                   <div className="flex items-center gap-1.5">

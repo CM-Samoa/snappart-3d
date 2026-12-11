@@ -9,6 +9,8 @@ const fixtureDir = path.join(os.homedir(), 'snappart-fixtures');
 
 describe('SnapPart 3D packaged app', () => {
   it('shows the toolbar and the bed without console errors', async () => {
+    try { await browser.setWindowRect(0, 0, 2560, 1440); } catch (err) { /* the driver may clamp the size */ }
+    try { await browser.maximizeWindow(); } catch (err) { /* the runner may already be full screen */ }
     await browser.waitUntil(async () => {
       const state = await browser.execute(() => {
         const app = window.SnapPartApp;
@@ -100,6 +102,30 @@ describe('SnapPart 3D packaged app', () => {
       });
     }
 
+    try { await browser.setWindowRect(0, 0, 2560, 1440); } catch (err) { /* the driver may clamp the size */ }
+    try { await browser.maximizeWindow(); } catch (err) { /* the runner may already be full screen */ }
+    await browser.execute(() => {
+      window.dispatchEvent(new ErrorEvent('error', {
+        message: 'ResizeObserver loop completed with undelivered notifications.',
+        filename: location.href,
+        lineno: 0,
+        colno: 0,
+      }));
+      window.dispatchEvent(new ErrorEvent('error', {
+        message: 'ResizeObserver loop limit exceeded',
+        lineno: 0,
+        colno: 0,
+      }));
+    });
+    const overlay = await $('#snappart-boot-error');
+    if (await overlay.isExisting()) {
+      throw new Error('ResizeObserver warning opened the error overlay: ' + await overlay.getText());
+    }
+    const noted = await browser.execute(() => (window.__snappartErrors || []).join('\n'));
+    if (noted.indexOf('ResizeObserver') >= 0) throw new Error('ResizeObserver warning was recorded: ' + noted);
+    const toolbar = await $('[data-testid="tool-add"]');
+    if (!(await toolbar.isDisplayed())) throw new Error('the toolbar was not usable after the ResizeObserver warning');
+    await shot('no-resize-observer-overlay');
     await shot('empty-plate');
     await clickId('tool-add');
     await clickId('add-shape');
@@ -364,9 +390,46 @@ describe('SnapPart 3D packaged app', () => {
 
     const aiHead = await $('[data-testid="ai-panel-header"]');
     if (!(await aiHead.isExisting()) || !(await aiHead.isDisplayed())) await clickId('open-ai');
-    await clickId('stack-panels');
-    const tabs = await $('[data-testid="panel-tabs"]');
-    await tabs.waitForDisplayed({ timeout: 8000 });
+    const grip = await $('[data-testid="ai-panel-grip"]');
+    const dock = await $('[data-testid="dock"]');
+    await grip.waitForDisplayed({ timeout: 10000 });
+    await dock.waitForDisplayed({ timeout: 10000 });
+    const dockSize = await dock.getSize();
+    await browser.action('pointer')
+      .move({ origin: grip, x: 0, y: 0 })
+      .down({ button: 0 })
+      .pause(80)
+      .move({ origin: dock, x: Math.round(dockSize.width / 2), y: 48, duration: 500 })
+      .up({ button: 0 })
+      .perform();
+    const docked = await $('[data-testid="ai-docked"]');
+    await docked.waitForDisplayed({ timeout: 8000 });
+    const inside = await browser.execute(() => {
+      const dockNode = document.querySelector('[data-testid="dock"]');
+      const ai = document.querySelector('[data-testid="ai-docked"]');
+      return !!(dockNode && ai && dockNode.contains(ai));
+    });
+    if (!inside) throw new Error('AI Help did not snap into the tool dock');
+    const dockBefore = await browser.execute(() => {
+      const width = (id) => document.querySelector('[data-testid="' + id + '"]').getBoundingClientRect().width;
+      return { dock: width('dock'), tools: width('tools-header'), ai: width('ai-docked') };
+    });
+    const handle = await $('[data-testid="dock-resize"]');
+    await browser.action('pointer')
+      .move({ origin: handle, x: 0, y: 40 })
+      .down({ button: 0 })
+      .pause(60)
+      .move({ origin: handle, x: -120, y: 40, duration: 400 })
+      .up({ button: 0 })
+      .perform();
+    await browser.pause(200);
+    const dockAfter = await browser.execute(() => {
+      const width = (id) => document.querySelector('[data-testid="' + id + '"]').getBoundingClientRect().width;
+      return { dock: width('dock'), tools: width('tools-header'), ai: width('ai-docked') };
+    });
+    if (dockAfter.dock < dockBefore.dock + 40 || dockAfter.tools < dockBefore.tools + 40 || dockAfter.ai < dockBefore.ai + 40) {
+      throw new Error('docked panels did not resize together ' + JSON.stringify({ before: dockBefore, after: dockAfter }));
+    }
     await shot('docked-panels');
   });
 });
