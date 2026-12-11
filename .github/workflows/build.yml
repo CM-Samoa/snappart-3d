@@ -151,7 +151,7 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
           releaseBody: |
-            SnapPart 3D 0.1.3. Export writes a file for every mesh the app created, including a hollow open-top box. Import, Ollama, and Combine stay fixed.
+            SnapPart 3D 0.1.2. Imported meshes stay the real shape. Ollama does not ask for an API key. Combine keeps each part where it was. Export writes a file for every mesh the app created, including a hollow open-top box.
 
             Version 0.1.1 imported files as blocks and failed to export a hollow plate. Version 0.1.0 opened a blank window.
 
@@ -163,7 +163,7 @@ jobs:
 
             Windows SmartScreen: if you see More info, choose Run anyway. If the only choice is Don't run, unblock the download and open it again:
 
-            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.3_x64-setup.exe"`
+            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.2_x64-setup.exe"`
 
             Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
 

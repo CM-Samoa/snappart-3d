@@ -182,21 +182,29 @@ describe('SnapPart 3D packaged app', () => {
     ]);
     await browser.releaseActions();
     await shot('multi-select');
+    const beforeCombine = await browser.execute((left, right) => {
+      const parts = window.SnapPartApp.getParts();
+      const a = parts.find((part) => part.id === left);
+      const b = parts.find((part) => part.id === right);
+      return { a: window.SnapPartMesh.worldBounds(a), b: window.SnapPartMesh.worldBounds(b) };
+    }, leftId, rightId);
     await clickId('tool-merge');
     const combine = await $('[data-testid="combine"]');
     await combine.waitForExist({ timeout: 10000 });
     if (!(await combine.isEnabled())) throw new Error('shift-click did not select two parts');
     await combine.click();
     await waitCount(5);
-    const combined = await browser.execute(() => {
-      const parts = window.SnapPartApp.getParts();
-      const mesh = parts.find((part) => part.shape === 'mesh');
-      const stats = window.SnapPartApp.renderedStats();
-      const drawn = stats.find((item) => mesh && item.id === mesh.id);
-      return { found: !!mesh, triangles: drawn ? drawn.triangles : 0 };
-    });
-    if (!combined.found || combined.triangles <= 12) {
-      throw new Error('combine did not keep a real mesh ' + JSON.stringify(combined));
+    const combined = await browser.execute((before) => {
+      const mesh = window.SnapPartApp.getParts().find((part) => part.name === 'Merged Solid');
+      const box = mesh && window.SnapPartMesh.worldBounds(mesh);
+      if (!mesh || !box || !before.a || !before.b) return { error: 'missing merged solid' };
+      const min = [0, 1, 2].map((i) => Math.min(before.a.min[i], before.b.min[i]));
+      const max = [0, 1, 2].map((i) => Math.max(before.a.max[i], before.b.max[i]));
+      const delta = [0, 1, 2].map((i) => Math.max(Math.abs(box.min[i] - min[i]), Math.abs(box.max[i] - max[i])));
+      return { delta, box, min, max };
+    }, beforeCombine);
+    if (!combined || combined.error || combined.delta.some((n) => n > 1.5)) {
+      throw new Error('combine did not keep the parts in place ' + JSON.stringify(combined));
     }
     await shot('after-combine');
 
