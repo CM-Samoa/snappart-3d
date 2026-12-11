@@ -181,6 +181,7 @@
       base: part.base || null,
       features: part.features || [],
       indents: part.indents || [],
+      threads: part.threads || [],
       hollow: part.hollow || null,
       bevel: part.bevel || null,
       pins: part.pins || [],
@@ -842,6 +843,68 @@
     return current;
   }
 
+  // Where an outside thread sits on the part's own Y axis: from the bottom or from the top, with an offset and a length.
+  function threadZone(part, th) {
+    const total = Math.max(0.1, part.h);
+    const length = Math.max(0.5, Math.min(Number(th.length) || total, total));
+    const offset = Math.max(0, Math.min(Number(th.offset) || 0, total - length));
+    const y0 = th.start === 'top' ? total - offset - length : offset;
+    return { y0, y1: y0 + length, length };
+  }
+
+  // The solid of an outside thread, standing on z = 0 and rising to z = length, one twist per pitch.
+  function boltThreadSolid(Manifold, wasm, track, th, length) {
+    const F = root.SnapPartFasteners;
+    const pitch = Math.max(0.2, Number(th.pitch) || 1);
+    const loop = wasmCircleLoop(96, (u) => (F ? F.boltRadius(u, th) : th.major / 2));
+    const section = track.keep(new wasm.CrossSection([loop], 'Positive'));
+    const turns = length / pitch;
+    const divisions = Math.max(2, Math.min(900, Math.ceil(turns * 18)));
+    return track.keep(Manifold.extrude(section, length, divisions, 360 * turns));
+  }
+
+  // Real thread geometry: everything in the thread zone that lies outside the thread profile is removed.
+  function applyThreads(solid, part, Manifold, track) {
+    const threads = part.threads || [];
+    if (!threads.length) return solid;
+    const wasm = wasmApi();
+    let current = solid;
+    for (let n = 0; n < threads.length; n++) {
+      const th = threads[n];
+      if (!(Number(th.major) > 0) || !(Number(th.minor) > 0) || !(Number(th.pitch) > 0)) continue;
+      const zone = threadZone(part, th);
+      const reach = Math.max(part.w, part.d) / 2 + 1;
+      let sleeve = track.keep(Manifold.cylinder(zone.length, reach, reach, 64, false));
+      const profile = boltThreadSolid(Manifold, wasm, track, th, zone.length + 0.0);
+      sleeve = track.keep(sleeve.subtract(profile));
+      // z is the thread axis in the cutter frame; the part's axis is Y.
+      sleeve = track.keep(sleeve.rotate(-90, 0, 0));
+      sleeve = track.keep(sleeve.translate([0, zone.y0, 0]));
+      const next = track.keep(current.subtract(sleeve));
+      if (!next.isEmpty()) current = next;
+    }
+    return current;
+  }
+
+  // Just the thread solid in the part's local frame, for the live preview.
+  function threadPreviewMesh(part, th) {
+    if (!isReady()) return null;
+    const wasm = wasmApi();
+    const Manifold = wasm.Manifold;
+    const track = bucket();
+    try {
+      const zone = threadZone(part, th);
+      let body = boltThreadSolid(Manifold, wasm, track, th, zone.length);
+      body = track.keep(body.rotate(-90, 0, 0));
+      body = track.keep(body.translate([0, zone.y0, 0]));
+      return extract(body);
+    } catch (err) {
+      return null;
+    } finally {
+      track.free();
+    }
+  }
+
   function applyPins(solid, part, Manifold, track) {
     const pins = part.pins || [];
     let current = solid;
@@ -865,6 +928,7 @@
     try {
       let solid = baseSolid(part, Manifold, track);
       if (!solid || solid.isEmpty()) return null;
+      solid = applyThreads(solid, part, Manifold, track);
       solid = applyBevel(solid, part, Manifold, track);
       solid = applyHollow(solid, part, Manifold, track);
       solid = applyIndents(solid, part, Manifold, track);
@@ -1898,6 +1962,8 @@
     parseFile,
     parse3MF,
     holeLine,
+    threadPreviewMesh,
+    threadZone,
     lineHits,
     findFreeSpot: freeSpot,
     takeExportWarning,

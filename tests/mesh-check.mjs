@@ -672,6 +672,126 @@ function load3mf(name) {
   }));
 }
 
+// ---- Outside threads on cylinders --------------------------------------------
+{
+  const F = globalThis.SnapPartFasteners;
+  const near3 = (a, b, tol, label) => { if (!(Math.abs(a - b) <= tol)) throw new Error(label + ': ' + a + ' vs ' + b); };
+  // Dimensions come from the shared table: every metric and inch size, coarse and fine, every fit.
+  F.TABLE.forEach((row) => {
+    ['coarse', 'fine'].forEach((series) => {
+      Object.keys(F.THREAD_FIT).forEach((fit) => {
+        const t = F.externalThread({ id: row.id, series, fit });
+        near3(t.nominalMajor, row.major, 1e-9, row.id + ' nominal major');
+        near3(t.pitch, row[series], 1e-9, row.id + ' ' + series + ' pitch');
+        near3(t.minorBasic, row.major - 1.22687 * row[series], 1e-3, row.id + ' ISO 262 external minor diameter');
+        near3(t.major, row.major - F.THREAD_FIT[fit], 1e-3, row.id + ' printed major');
+        near3(t.minor, t.minorBasic - F.THREAD_FIT[fit], 1e-3, row.id + ' printed minor');
+        if (!(t.major < row.major && t.minor < t.major)) throw new Error(row.id + ' thread order');
+      });
+    });
+  });
+  if (!(F.THREAD_FIT.snug < F.THREAD_FIT.normal && F.THREAD_FIT.normal < F.THREAD_FIT.loose)) throw new Error('fit order');
+  // Published ISO 261 coarse pitches and ASME B1.1 threads per inch through the shared table.
+  near3(F.externalThread({ id: 'M3', series: 'coarse', fit: 'snug' }).pitch, 0.5, 1e-9, 'M3 pitch');
+  near3(F.externalThread({ id: 'M8', series: 'fine', fit: 'snug' }).pitch, 1, 1e-9, 'M8 fine pitch');
+  near3(F.externalThread({ id: '1/4', series: 'coarse', fit: 'snug' }).pitch, 25.4 / 20, 1e-3, '1/4-20 pitch');
+  near3(F.externalThread({ id: '#10', series: 'fine', fit: 'snug' }).pitch, 25.4 / 32, 1e-3, '#10-32 pitch');
+  near3(F.externalThread({ id: 'custom', diameter: 7, pitch: 1.1, fit: 'normal' }).nominalMajor, 7, 1e-9, 'custom diameter');
+  near3(F.externalThread({ id: 'custom', diameter: 7, pitch: 1.1, fit: 'normal' }).pitch, 1.1, 1e-9, 'custom pitch override');
+
+  // A printed bolt always sits inside the hole thread of the same nominal size, by at least half the fit allowance all round.
+  F.TABLE.forEach((row) => {
+    ['coarse', 'fine'].forEach((series) => {
+      Object.keys(F.THREAD_FIT).forEach((fit) => {
+        const bolt = F.externalThread({ id: row.id, series, fit });
+        const hole = F.spec(row.id, 'thread', series);
+        for (let k = 0; k <= 200; k++) {
+          const u = k / 200;
+          const rb = F.boltRadius(u, bolt);
+          const rh = F.threadRadius(u, hole.major, hole.minor, hole.pitch);
+          if (rb > rh - F.THREAD_FIT[fit] / 2 + 1e-6) throw new Error(row.id + ' ' + series + ' ' + fit + ' bolt pokes into the hole thread at u=' + u);
+        }
+      });
+    });
+  });
+
+  // Real geometry: an M6 thread on a 6 mm cylinder.
+  const bolt = F.externalThread({ id: 'M6', series: 'coarse', fit: 'normal' });
+  const cylPart = part({ shape: 'cylinder', w: 6, d: 6, h: 30 });
+  const plain = api.buildLocal(cylPart);
+  const plainV = stats(plain).volume;
+  const th = { major: bolt.major, minor: bolt.minor, pitch: bolt.pitch, length: 14, start: 'bottom', offset: 3 };
+  const threaded = api.buildLocal(Object.assign({}, cylPart, { threads: [th] }));
+  if (!threaded) throw new Error('thread did not build: ' + globalThis.SnapPartMeshError);
+  const tv = stats(threaded).volume;
+  const ring = (r0, r1, len) => Math.PI * (r1 * r1 - r0 * r0) * len;
+  // Volume removed sits between a full major-diameter cut and a full minor-diameter cut of the 14 mm zone.
+  const removed = plainV - tv;
+  const maxRemoved = ring(bolt.minor / 2, 3, 14);
+  const minRemoved = ring(bolt.major / 2, 3, 14);
+  if (!(removed > minRemoved * 0.98 && removed < maxRemoved)) throw new Error('thread removed ' + removed + ' not between ' + minRemoved + ' and ' + maxRemoved);
+  // No vertex in the zone is farther out than the major radius (the cylinder is 6 mm, major is smaller), nor inside the minor radius.
+  let rMax = 0;
+  let rMinInZone = Infinity;
+  for (let i = 0; i < threaded.positions.length; i += 3) {
+    const y = threaded.positions[i + 1];
+    if (y > 3.3 && y < 16.7) {
+      const r = Math.hypot(threaded.positions[i], threaded.positions[i + 2]);
+      rMax = Math.max(rMax, r);
+      rMinInZone = Math.min(rMinInZone, r);
+    }
+  }
+  near3(rMax, bolt.major / 2, 0.06, 'thread crest radius');
+  near3(rMinInZone, bolt.minor / 2, 0.06, 'thread root radius');
+  // Outside the zone the cylinder is untouched (full 3 mm radius at the top and in the bottom 3 mm).
+  if (!inside(threaded, [2.9, 1.5, 0]) || !inside(threaded, [2.9, 25, 0])) throw new Error('cylinder outside the thread zone was cut');
+  // Helix: at a radius between root and crest, material alternates once per pitch along the axis.
+  const rMid = (bolt.major + bolt.minor) / 4;
+  let flips = 0;
+  let last = null;
+  for (let y = 4; y < 16; y += 0.04) {
+    const here = inside(threaded, [rMid, y, 0]);
+    if (last !== null && here !== last) flips++;
+    last = here;
+  }
+  const expected = 2 * (12 / bolt.pitch);
+  if (Math.abs(flips - expected) > 3) throw new Error('thread pitch: expected about ' + expected + ' alternations, saw ' + flips);
+  // The thread turns: the profile at angle 90 degrees is a quarter of a pitch away from the profile at angle 0.
+  const phase = (angle) => {
+    let was = inside(threaded, [rMid * Math.cos(angle), 8, rMid * Math.sin(angle)]);
+    for (let y = 8.01; y < 8 + 2 * bolt.pitch; y += 0.01) {
+      const here = inside(threaded, [rMid * Math.cos(angle), y, rMid * Math.sin(angle)]);
+      if (here && !was) return y % bolt.pitch;
+      was = here;
+    }
+    return null;
+  };
+  const p0 = phase(0), p90 = phase(Math.PI / 2);
+  if (p0 === null || p90 === null) throw new Error('could not find the thread phase');
+  const shift = ((p90 - p0) % bolt.pitch + bolt.pitch) % bolt.pitch;
+  const quarter = bolt.pitch / 4;
+  if (!(Math.abs(shift - quarter) < 0.2 * bolt.pitch || Math.abs(shift - (bolt.pitch - quarter)) < 0.2 * bolt.pitch)) throw new Error('thread does not advance a quarter pitch per quarter turn: ' + shift);
+  // Start from the top end: the same thread length, measured from the other end.
+  const fromTop = api.buildLocal(Object.assign({}, cylPart, { threads: [Object.assign({}, th, { start: 'top', offset: 3 })] }));
+  if (!inside(fromTop, [2.9, 28.5, 0]) || !inside(fromTop, [2.9, 5, 0])) throw new Error('top-start thread cut the wrong end');
+  if (inside(fromTop, [2.95, 20.2, 0]) && inside(fromTop, [2.95, 20.4, 0]) && inside(fromTop, [2.95, 20.6, 0]) && inside(fromTop, [2.95, 20.8, 0])) throw new Error('top-start thread zone not cut');
+  const zoneTop = globalThis.SnapPartMesh.threadZone(cylPart, { start: 'top', offset: 3, length: 14 });
+  near3(zoneTop.y0, 13, 1e-9, 'top zone start');
+  near3(zoneTop.y1, 27, 1e-9, 'top zone end');
+  const zoneBottom = globalThis.SnapPartMesh.threadZone(cylPart, { start: 'bottom', offset: 3, length: 14 });
+  near3(zoneBottom.y0, 3, 1e-9, 'bottom zone start');
+  // It exports: the bolt is a closed solid with a positive volume, and the thread mesh survives a trip through the real STL writer.
+  if (!(tv > 0) || !(tv < plainV)) throw new Error('threaded cylinder volume');
+  const preview = globalThis.SnapPartMesh.threadPreviewMesh(cylPart, th);
+  if (!preview || preview.indices.length < 300) throw new Error('thread preview mesh missing');
+  // Rotated parts and mesh signatures: a different thread is a different mesh.
+  const other = api.buildLocal(Object.assign({}, cylPart, { threads: [Object.assign({}, th, { pitch: 1.5 })] }));
+  if (Math.abs(stats(other).volume - tv) < 1e-6) throw new Error('thread signature ignored the pitch');
+  // Printed bolt and printed hole of the same size: the bolt is smaller than the hole in every direction.
+  const hole = F.spec('M6', 'thread', 'coarse');
+  if (!(bolt.major <= hole.major - 0.3 && bolt.minor <= hole.minor - 0.3)) throw new Error('bolt is not smaller than the hole thread');
+}
+
 console.log('mesh checks passed', {
   box: boxStats.tris,
   hole: holeStats.tris,

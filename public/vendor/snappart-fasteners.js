@@ -165,7 +165,54 @@
     return R - (R - r1) * (t - flatRoot) / (flatCrest - flatRoot);
   }
 
+  // Outside (bolt) threads for printing. A printed bolt has to fit a printed hole of the same nominal size, and the hole's
+  // modelled thread is cut at the nominal profile with no clearance, so the bolt gives up room all the way round.
+  // The numbers are the total (diametral) reduction of both the major and the minor diameter, in millimetres.
+  const THREAD_FIT = { snug: 0.2, normal: 0.35, loose: 0.5 };
+
+  // Dimensions of an outside thread for one standard size (or a custom diameter) and fit.
+  //   nominal major ........ the table's major diameter, or the custom diameter
+  //   pitch ................ the table's coarse or fine pitch, or an override
+  //   minor (basic) ........ d - 1.22687 P, the ISO 262 external root diameter
+  //   major / minor ........ the printed values: the nominal ones minus the fit allowance
+  function externalThread(opts) {
+    const fit = THREAD_FIT[opts.fit] != null ? opts.fit : 'normal';
+    const row = opts.id && opts.id !== 'custom' ? BY_ID[opts.id] : null;
+    let nominal = row ? row.major : Number(opts.diameter);
+    if (!(nominal > 0)) nominal = 6;
+    let pitch = Number(opts.pitch);
+    if (!(pitch > 0)) {
+      if (row) pitch = opts.series === 'fine' ? row.fine : row.coarse;
+      else pitch = defaultPitchFor(nominal);
+    }
+    const allowance = THREAD_FIT[fit];
+    const minorBasic = +(nominal - 1.22687 * pitch).toFixed(4);
+    return {
+      id: row ? row.id : 'custom', system: row ? row.system : 'metric', fit, allowance,
+      nominalMajor: nominal, pitch, minorBasic,
+      major: +(nominal - allowance).toFixed(4),
+      minor: +(minorBasic - allowance).toFixed(4),
+    };
+  }
+
+  // ISO coarse pitch of the nearest metric size, so a custom diameter starts with a sensible pitch.
+  function defaultPitchFor(diameter) {
+    let best = null;
+    TABLE.forEach((row) => {
+      if (row.system !== 'metric') return;
+      if (!best || Math.abs(row.major - diameter) < Math.abs(best.major - diameter)) best = row;
+    });
+    if (diameter > 12) return +(Math.min(4, 1.75 + (diameter - 12) * 0.12)).toFixed(2);
+    return best ? best.coarse : 1;
+  }
+
+  // Void radius of an internal thread with the clearance of this bolt removed: the outside thread radius at u.
+  function boltRadius(u, thread) {
+    return threadRadius(u, thread.major, thread.minor, thread.pitch);
+  }
+
   root.SnapPartFasteners = {
+    THREAD_FIT, externalThread, defaultPitchFor, boltRadius,
     TABLE, BY_ID, IN, SCREW_LENGTHS_MM, SCREW_LENGTHS_IN,
     label, spec, pocketSizes, lengthHelper, threadRadius,
   };

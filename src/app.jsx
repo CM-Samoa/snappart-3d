@@ -131,6 +131,34 @@
       return { group: pivot, drill };
     }
 
+    // Live preview of an outside thread: the real thread solid, drawn over the part.
+    let threadPreviewKey = '';
+    let threadPreviewMesh = null;
+    function buildThreadPreview(part, th) {
+      const key = JSON.stringify([part.w, part.d, part.h, th]);
+      if (key !== threadPreviewKey) {
+        threadPreviewKey = key;
+        try { threadPreviewMesh = window.SnapPartMesh.threadPreviewMesh(part, th); } catch (err) { threadPreviewMesh = null; }
+      }
+      const pivot = new THREE.Group();
+      pivot.position.set(part.x, (part.y || 0) + part.h / 2, part.z);
+      pivot.rotation.set(THREE.MathUtils.degToRad(part.rx || 0), THREE.MathUtils.degToRad(part.ry || 0), THREE.MathUtils.degToRad(part.rz || 0), 'XYZ');
+      const inner = new THREE.Group();
+      inner.position.set(0, -part.h / 2, 0);
+      pivot.add(inner);
+      if (threadPreviewMesh && threadPreviewMesh.indices.length) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(threadPreviewMesh.positions), 3));
+        geo.setIndex(new THREE.BufferAttribute(new Uint32Array(threadPreviewMesh.indices), 1));
+        geo.computeVertexNormals();
+        const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0x7c2d12, transparent: true, opacity: 0.85, depthTest: false, depthWrite: false }));
+        mesh.renderOrder = 20;
+        mesh.userData = { threadPreview: true };
+        inner.add(mesh);
+      }
+      return { group: pivot, ok: !!threadPreviewMesh };
+    }
+
     // Live preview of the hole in the 3D view: bore, thread, head recess and nut pocket, placed on the part.
     function buildHolePreview(hp, part, origin, dir, line) {
       const pivot = new THREE.Group();
@@ -236,12 +264,14 @@
       suffix = '',
       accentClass = 'text-sky-300',
       onChangeMm,
-      testId
+      testId,
+      decimals
     }) {
       const factor = isRawUnit ? 1 : (unit === 'in' ? 1 / 25.4 : 1);
-      const displayVal = +(valueMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
-      const displayMin = +(minMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
-      const displayMax = +(maxMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
+      const places = decimals != null ? (isRawUnit ? decimals : (unit === 'in' ? decimals + 2 : decimals)) : (isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
+      const displayVal = +(valueMm * factor).toFixed(places);
+      const displayMin = +(minMm * factor).toFixed(places);
+      const displayMax = +(maxMm * factor).toFixed(places);
       const displayStep = +(stepMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 2));
 
       const [draft, setDraft] = useState(String(displayVal));
@@ -328,6 +358,7 @@
       { id: 'viewIso', label: 'Isometric view', combos: ['4', 'Numpad4'] },
       { id: 'combine', label: 'Combine', combos: ['Ctrl+G'] },
       { id: 'hole', label: 'Hole', combos: ['H'] },
+      { id: 'thread', label: 'Add thread', combos: ['T'] },
       { id: 'cut', label: 'Cut / split', combos: ['C'] },
       { id: 'indent', label: 'Indent', combos: ['I'] },
       { id: 'bevel', label: 'Round edges', combos: ['B'] },
@@ -554,6 +585,11 @@
         ...fastenerDefaults('M4', 'normal', 'coarse'),
       }));
 
+      // Outside threads on cylinders
+      const [threadParams, setThreadParams] = useState({
+        preset: 'M6', series: 'coarse', fit: 'normal', diameter: 6, pitch: null, length: 12, start: 'top', offset: 0,
+      });
+
       // Indent / Pocket Dip Tool
       const [indentParams, setIndentParams] = useState({
         shape: 'rect',
@@ -649,7 +685,7 @@
       const actionsRef = useRef({});
       stateRef.current = {
         theme, unit, bedKey, magnetSnap, safeMode, showGrid, gridSpacing, xrayMode,
-        stackMode, handPanMode, camSettings, activeTool, parts, selectedIds,
+        stackMode, handPanMode, camSettings, threadParams, activeTool, parts, selectedIds,
         stretchParams, rotateParams, cutParams, holeParams, indentParams, bevelParams, hollowParams,
         addParams, showExportModal, aiSettingsOpen, shortcutsOpen, cheatOpen, aiSettings, aiKey, aiImage
       };
@@ -2167,6 +2203,15 @@
           built.handles.forEach((h) => gizmoHandlesRef.current.push(h));
         }
 
+        // 3A. OUTSIDE THREAD TOOL: the real thread shape, shown before it is applied
+        if (activeTool === 'thread' && (target.shape === 'cylinder' || target.shape === 'tube')) {
+          const dims = threadDims(threadParams, target);
+          const preview = buildThreadPreview(target, {
+            major: dims.ext.major, minor: dims.ext.minor, pitch: dims.ext.pitch, length: dims.length, start: threadParams.start, offset: dims.offset,
+          });
+          gizmoGroup.add(preview.group);
+        }
+
         // 3B. INDENT / POCKET DIP TOOL: live pocket preview on whichever face was picked, with widen, lengthen, deepen and move handles
         if (activeTool === 'indent') {
           const ip = indentParams.partId === target.id && indentParams.origin ? indentParams : { ...indentParams, origin: [0, target.h, 0], faceNormal: [0, 1, 0] };
@@ -2218,7 +2263,7 @@
           gizmoGroup.add(knob);
           gizmoHandlesRef.current.push(knob);
         }
-      }, [parts, selectedIds, activeTool, xrayMode, theme, cutParams, stretchParams, holeParams, indentParams, hollowParams, bevelParams, meshEpoch]);
+      }, [parts, selectedIds, activeTool, xrayMode, theme, cutParams, stretchParams, holeParams, indentParams, threadParams, hollowParams, bevelParams, meshEpoch]);
 
       useEffect(() => {
         rebuildSceneAndGizmos();
@@ -2971,6 +3016,29 @@
         showToast(`Applied ${feat.diameter.toFixed(1)} mm ${feat.thread ? 'threaded ' : ''}${feat.type} hole ${where}`);
       };
 
+      // Outside thread: the dimensions come from the shared fastener table, then the print fit is taken off.
+      const threadDims = (tp, part) => {
+        const ext = FAST.externalThread({ id: tp.preset, series: tp.series, fit: tp.fit, diameter: tp.diameter, pitch: tp.pitch });
+        const total = part ? part.h : 1000;
+        const length = Math.max(0.5, Math.min(Number(tp.length) || 10, total));
+        const offset = Math.max(0, Math.min(Number(tp.offset) || 0, total - length));
+        return { ext, length, offset };
+      };
+      const applyThreadFeature = () => {
+        const part = stateRef.current.parts.find(q => q.id === stateRef.current.selectedIds[stateRef.current.selectedIds.length - 1]);
+        if (!part || !(part.shape === 'cylinder' || part.shape === 'tube')) { showToast('Select a cylinder or tube to add a thread.'); return; }
+        const { ext, length, offset } = threadDims(stateRef.current.threadParams, part);
+        const tp = stateRef.current.threadParams;
+        const record = {
+          id: tp.preset, series: tp.series, fit: tp.fit, nominal: ext.nominalMajor,
+          major: ext.major, minor: ext.minor, pitch: +ext.pitch.toFixed(4),
+          length: +length.toFixed(3), start: tp.start, offset: +offset.toFixed(3),
+        };
+        pushUndo('Thread', '⌇');
+        setParts(prev => prev.map(q => q.id === part.id ? { ...q, threads: [...(q.threads || []), record] } : q));
+        showToast('Added ' + (tp.preset === 'custom' ? ext.nominalMajor + ' mm' : tp.preset) + ' x ' + record.pitch + ' thread, ' + record.length + ' mm long');
+      };
+
       const applyIndentFeature = () => {
         if (!primaryPart) return;
         const ip = indentParams;
@@ -3672,6 +3740,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         { id: 'rotate', label: 'Rotate', icon: '↻' },
         { id: 'cut', label: 'Cut / Split', icon: '✂' },
         { id: 'hole', label: 'Hole & Mount', icon: '◎' },
+        { id: 'thread', label: 'Add Thread', icon: '⌇' },
         { id: 'indent', label: 'Indent / Dip', icon: '⌴' },
         { id: 'bevel', label: 'Round / Bevel', icon: '╭' },
         { id: 'hollow', label: 'Hollow & Rib', icon: '回' },
@@ -3836,6 +3905,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         if (s.showExportModal || s.aiSettingsOpen || s.shortcutsOpen || s.cheatOpen) return;
         const tool = s.activeTool;
         if (tool === 'hole') applyHoleFeature();
+        else if (tool === 'thread') applyThreadFeature();
         else if (tool === 'indent') applyIndentFeature();
         else if (tool === 'bevel') applyBevelFeature();
         else if (tool === 'hollow') applyHollowFeature();
@@ -3878,6 +3948,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         else if (actionId === 'combine') mergeSelectedParts();
         else if (actionId === 'hole') setActiveTool('hole');
         else if (actionId === 'cut') setActiveTool('cut');
+        else if (actionId === 'thread') setActiveTool('thread');
         else if (actionId === 'indent') setActiveTool('indent');
         else if (actionId === 'bevel') setActiveTool('bevel');
         else if (actionId === 'hollow') setActiveTool('hollow');
@@ -3995,6 +4066,19 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
           const v = new THREE.Vector3(r[0] + (part.x || 0), r[1] + (part.y || 0) + part.h / 2, r[2] + (part.z || 0)).project(cameraRef.current);
           const rect = mountRef.current.getBoundingClientRect();
           return { x: (v.x * 0.5 + 0.5) * rect.width + rect.left, y: (-v.y * 0.5 + 0.5) * rect.height + rect.top };
+        },
+        threadPreviewInfo: () => {
+          let meshes = 0;
+          let triangles = 0;
+          if (gizmoGroupRef.current) {
+            gizmoGroupRef.current.traverse((node) => {
+              if (node.userData && node.userData.threadPreview && node.geometry) {
+                meshes += 1;
+                triangles += node.geometry.index ? node.geometry.index.count / 3 : 0;
+              }
+            });
+          }
+          return { meshes, triangles };
         },
         cameraState: () => {
           const c = camStateRef.current;
@@ -4425,6 +4509,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     <button onClick={() => { setActiveTool('rotate'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Rotate (X / Y / Z)</button>
                     <button onClick={() => { setActiveTool('cut'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Cut / Split Here</button>
                     <button onClick={() => { setActiveTool('hole'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Add Hole / Mount</button>
+                    {(() => { const hit = parts.find(q => q.id === contextMenu.partId); return hit && (hit.shape === 'cylinder' || hit.shape === 'tube') ? (
+                      <button data-testid="ctx-add-thread" onClick={() => { setActiveTool('thread'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-amber-300 font-medium">Add Thread</button>
+                    ) : null; })()}
                     <button onClick={() => { setActiveTool('indent'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-orange-300 font-medium">Add Indent / Pocket Dip</button>
                     <button onClick={() => { setActiveTool('hollow'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Hollow / Reinforce Ribs</button>
                     <button onClick={() => { setActiveTool('bevel'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Round / Bevel Edges</button>
@@ -5102,6 +5189,87 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
 
                     <button onClick={applyHoleFeature} className="w-full py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold">
                       Apply Hole / Mount
+                    </button>
+                  </>
+                  );
+                })()}
+
+                {/* OUTSIDE THREAD TOOL */}
+                {activeTool === 'thread' && (() => {
+                  const tp = threadParams;
+                  const isRound = !!primaryPart && (primaryPart.shape === 'cylinder' || primaryPart.shape === 'tube');
+                  const dims = threadDims(tp, primaryPart);
+                  const ext = dims.ext;
+                  const row = FAST.BY_ID[tp.preset];
+                  const sel = 'mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white';
+                  const chip = (on) => `py-1.5 px-2 rounded-lg border font-medium ${on ? 'border-amber-400 bg-amber-500/20 text-amber-200' : 'border-slate-800 bg-slate-900 text-slate-400'}`;
+                  const setSize = (id) => setThreadParams(p => ({ ...p, preset: id, pitch: null, diameter: id === 'custom' ? p.diameter : FAST.BY_ID[id].major }));
+                  const cylinderDia = primaryPart ? Math.min(primaryPart.w, primaryPart.d) : 0;
+                  const tooThin = isRound && cylinderDia < ext.major - 0.05;
+                  const tooFat = isRound && cylinderDia > ext.nominalMajor + 0.6;
+                  return (
+                  <>
+                    <div data-testid="thread-help" className="text-[11px] leading-snug text-slate-400 bg-slate-900/70 border border-slate-800 rounded-lg px-2 py-1.5">
+                      Select a cylinder or tube, pick a size, and set where the thread starts. The orange preview is the real thread. Press Apply to cut it.
+                    </div>
+                    {!isRound && (
+                      <div data-testid="thread-need-cylinder" className="text-[11px] text-amber-200 bg-amber-950/40 border border-amber-800/60 rounded-lg px-2 py-1.5">
+                        Select a cylinder or tube first. Add one from Import / Add, then come back here.
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="text-[11px] text-slate-400">Size
+                        <select data-testid="thread-preset" value={tp.preset} onChange={(e) => setSize(e.target.value)} className={sel}>
+                          <option value="custom">Custom diameter</option>
+                          <optgroup label="Metric">
+                            {FAST.TABLE.filter(r => r.system === 'metric').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
+                          <optgroup label="SAE / inch">
+                            {FAST.TABLE.filter(r => r.system === 'imperial').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
+                        </select>
+                      </label>
+                      <label className="text-[11px] text-slate-400">Thread series
+                        <select data-testid="thread-series" disabled={!row} value={tp.series} onChange={(e) => setThreadParams(p => ({ ...p, series: e.target.value, pitch: null }))} className={sel + ' disabled:opacity-40'}>
+                          <option value="coarse">{row && row.system === 'imperial' ? 'UNC (coarse)' : 'Coarse'}</option>
+                          <option value="fine">{row && row.system === 'imperial' ? 'UNF (fine)' : 'Fine'}</option>
+                        </select>
+                      </label>
+                      <label className="text-[11px] text-slate-400 col-span-2">3D-print fit
+                        <select data-testid="thread-fit" value={tp.fit} onChange={(e) => setThreadParams(p => ({ ...p, fit: e.target.value }))} className={sel}>
+                          <option value="loose">Loose (turns freely, {FAST.THREAD_FIT.loose} mm smaller)</option>
+                          <option value="normal">Normal ({FAST.THREAD_FIT.normal} mm smaller)</option>
+                          <option value="snug">Snug ({FAST.THREAD_FIT.snug} mm smaller)</option>
+                        </select>
+                      </label>
+                    </div>
+                    {tp.preset === 'custom' && (
+                      <SliderWithInput label="Thread diameter" valueMm={tp.diameter} minMm={1.5} maxMm={60} stepMm={0.1} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, diameter: +v.toFixed(2), pitch: p.pitch }))} />
+                    )}
+                    <SliderWithInput label="Thread pitch" decimals={2} valueMm={+ext.pitch.toFixed(3)} minMm={0.25} maxMm={6} stepMm={0.05} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, pitch: +v.toFixed(3) }))} />
+                    <SliderWithInput label="Thread length" valueMm={+dims.length.toFixed(2)} minMm={0.5} maxMm={Math.max(1, primaryPart ? primaryPart.h : 50)} stepMm={0.5} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, length: +v.toFixed(2) }))} />
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button data-testid="thread-start-top" onClick={() => setThreadParams(p => ({ ...p, start: 'top' }))} className={chip(tp.start === 'top')}>Start at top</button>
+                      <button data-testid="thread-start-bottom" onClick={() => setThreadParams(p => ({ ...p, start: 'bottom' }))} className={chip(tp.start === 'bottom')}>Start at bottom</button>
+                    </div>
+                    <SliderWithInput label="Start offset from that end" valueMm={+dims.offset.toFixed(2)} minMm={0} maxMm={Math.max(0.1, primaryPart ? +(primaryPart.h - dims.length).toFixed(2) : 50)} stepMm={0.5} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, offset: +v.toFixed(2) }))} />
+                    <div data-testid="thread-info" className="text-[11px] leading-snug text-emerald-200 bg-emerald-950/40 border border-emerald-800/60 rounded-lg px-2 py-1.5">
+                      {tp.preset === 'custom' ? ext.nominalMajor + ' mm' : FAST.label(row)} x {ext.pitch.toFixed(2)} mm pitch. Printed outside diameter {ext.major.toFixed(2)} mm, root {ext.minor.toFixed(2)} mm: it fits a printed {tp.preset === 'custom' ? 'hole made for ' + ext.nominalMajor + ' mm' : 'threaded ' + tp.preset + ' hole'} with the {tp.fit} fit.
+                    </div>
+                    {tooThin && (
+                      <div data-testid="thread-warning" className="text-[11px] text-amber-200 bg-amber-950/40 border border-amber-800/60 rounded-lg px-2 py-1.5 space-y-1">
+                        <div>This cylinder is {cylinderDia.toFixed(1)} mm across, thinner than the {ext.major.toFixed(2)} mm thread, so the crests would be cut flat.</div>
+                        <button data-testid="thread-fit-cylinder" type="button" onClick={() => { pushUndo('Resize cylinder', '↔'); setParts(prev => prev.map(q => q.id === primaryPart.id ? { ...q, w: +ext.major.toFixed(2), d: +ext.major.toFixed(2) } : q)); }} className="px-2 py-1 rounded border border-amber-400 text-amber-100">Make the cylinder {ext.major.toFixed(2)} mm</button>
+                      </div>
+                    )}
+                    {tooFat && (
+                      <div data-testid="thread-note" className="text-[11px] text-slate-400">The cylinder is wider than the thread, so the thread area is cut down to {ext.major.toFixed(2)} mm and the rest stays full size.</div>
+                    )}
+                    {primaryPart && (primaryPart.threads || []).length > 0 && (
+                      <button data-testid="thread-clear" type="button" onClick={() => { pushUndo('Remove threads', '⌇'); setParts(prev => prev.map(q => q.id === primaryPart.id ? { ...q, threads: [] } : q)); showToast('Removed the threads from this part'); }} className="w-full py-1.5 rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-800">Remove {(primaryPart.threads || []).length} thread{(primaryPart.threads || []).length === 1 ? '' : 's'} from this part</button>
+                    )}
+                    <button data-testid="thread-apply" disabled={!isRound} onClick={applyThreadFeature} className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold disabled:opacity-40">
+                      Apply Thread
                     </button>
                   </>
                   );
