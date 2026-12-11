@@ -62,11 +62,19 @@ jobs:
           $PWD.Path >> $env:GITHUB_PATH
       - name: Install tauri-driver
         run: cargo install tauri-driver --locked
+      - name: Install gsudo
+        run: winget install --id gerardog.gsudo --exact --version 2.6.1 --source winget --installer-type wix --silent --accept-package-agreements --accept-source-agreements
       - name: Build the release executable
         run: npx tauri build
       - name: Assert the toolbar and bed render
         working-directory: e2e
-        run: npm test
+        run: |
+          $gsudo = "$env:ProgramFiles\gsudo\Current\gsudo.exe"
+          if (-not (Test-Path $gsudo)) { throw "gsudo was not installed" }
+          # The runner is elevated. WebView2 150 drops WEBVIEW2_* environment
+          # variables for a high-integrity process, so tauri-driver never gets
+          # a debugging port. Medium integrity is the normal desktop level.
+          & $gsudo --direct --integrity Medium npm test
 
   macos-smoke:
     name: Packaged app (macOS)
