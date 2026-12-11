@@ -436,3 +436,65 @@ test('built-in editor works when Ollama is absent, and mocks answer', async ({ p
   await expect.poll(async () => page.evaluate(() => window.SnapPartApp.getParts()[0].h)).toBeCloseTo(9, 0);
   anthropic.close();
 });
+
+test('shortcuts, rebinding, and the history timeline restore the scene', async ({ page }) => {
+  await addShape(page, 'box', { w: 20, d: 20, h: 10 });
+  await page.keyboard.press('Control+D');
+  await expect(page.getByTestId('part-count')).toHaveText('2');
+  const duplicated = await page.evaluate(() => window.SnapPartApp.sceneStamp());
+  await page.keyboard.press('Control+Z');
+  await expect(page.getByTestId('part-count')).toHaveText('1');
+  await page.keyboard.press('Control+Shift+Z');
+  await expect(page.getByTestId('part-count')).toHaveText('2');
+  await page.getByTestId('timeline-step-0').click();
+  await expect(page.getByTestId('part-count')).toHaveText('0');
+  await page.getByTestId('timeline-step-2').click();
+  expect(await page.evaluate(() => window.SnapPartApp.sceneStamp())).toEqual(duplicated);
+
+  await page.getByTestId('timeline-step-1').click();
+  await expect(page.getByTestId('part-count')).toHaveText('1');
+  await page.keyboard.press('h');
+  await pressEnter(page);
+  await expect.poll(async () => page.evaluate(() => window.SnapPartApp.getParts()[0].features.length)).toBe(1);
+  const holedTris = await page.evaluate(() => window.SnapPartApp.renderedStats().reduce((sum, item) => sum + item.triangles, 0));
+  await page.getByTestId('timeline-step-1').click();
+  await expect.poll(async () => page.evaluate(() => window.SnapPartApp.getParts()[0].features.length)).toBe(0);
+  await expect.poll(async () => page.evaluate(() => window.SnapPartApp.renderedStats().reduce((sum, item) => sum + item.triangles, 0))).toBeLessThan(holedTris);
+  const labels = await page.evaluate(() => window.SnapPartApp.history().map((step) => step.label));
+  expect(labels).toContain('Hole');
+
+  await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); });
+  await page.keyboard.press('Delete');
+  expect(await page.evaluate(() => window.SnapPartApp.history().map((step) => step.label))).toEqual(['Empty plate', 'Add Solid Block', 'Delete']);
+
+  await page.keyboard.press('Control+Z');
+  await page.getByTestId('open-ai').click();
+  await page.getByTestId('ai-input').click();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.press('Control+D');
+  await expect(page.getByTestId('part-count')).toHaveText('1');
+
+  await page.getByTestId('history-limit').fill('40');
+  await page.getByTestId('open-shortcuts').click();
+  await page.getByTestId('bind-duplicate').click();
+  await page.keyboard.press('Control+Z');
+  await expect(page.getByTestId('shortcut-conflict')).toContainText('Undo');
+  await page.getByTestId('bind-duplicate').click();
+  await page.keyboard.press('Control+B');
+  await expect(page.getByTestId('bind-duplicate')).toContainText('Ctrl+B');
+  await page.getByTestId('shortcut-settings').getByRole('button', { name: '✕' }).click();
+  await expect(page.getByTestId('shortcut-settings')).toBeHidden();
+  await page.keyboard.press('?');
+  await expect(page.getByTestId('cheat-sheet')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await page.waitForFunction(() => window.SnapPartApp && window.SnapPartApp.ready());
+  await addShape(page, 'box', { w: 20, d: 20, h: 10 });
+  await page.keyboard.press('Control+D');
+  await expect(page.getByTestId('part-count')).toHaveText('1');
+  await page.keyboard.press('Control+B');
+  await expect(page.getByTestId('part-count')).toHaveText('2');
+  await page.getByTestId('open-shortcuts').click();
+  await expect(page.getByTestId('bind-duplicate')).toContainText('Ctrl+B');
+  await expect(page.getByTestId('history-limit')).toHaveValue('40');
+});

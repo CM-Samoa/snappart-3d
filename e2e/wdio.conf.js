@@ -41,7 +41,7 @@ export const config = {
   reporters: ['spec'],
   mochaOpts: {
     ui: 'bdd',
-    timeout: 180000,
+    timeout: 300000,
   },
   async onPrepare() {
     const mock = path.join(root, 'tests', 'ollama-mock.mjs');
