@@ -11,6 +11,11 @@ fn main() {
                 "packaged_test_config",
                 "pick_export_path",
                 "write_export",
+                "recent_projects",
+                "last_project_path",
+                "forget_project",
+                "reuse_saved_path",
+                "open_project",
             ]),
         ),
     )

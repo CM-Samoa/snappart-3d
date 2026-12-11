@@ -14,6 +14,13 @@
     "allow-packaged-test-config",
     "allow-pick-export-path",
     "allow-write-export",
+    "allow-recent-projects",
+    "allow-last-project-path",
+    "allow-forget-project",
+    "allow-reuse-saved-path",
+    "allow-open-project",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
     "dialog:allow-open",
     "fs:allow-read-file",
     {

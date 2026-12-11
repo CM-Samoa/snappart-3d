@@ -57,6 +57,7 @@
     };
 
     // Fastener sizes live in one table: public/vendor/snappart-fasteners.js.
+    const APP_VERSION = '0.1.6';
     const FAST = window.SnapPartFasteners;
     const FASTENER_IDS = FAST.TABLE.map((row) => row.id);
 
@@ -364,7 +365,10 @@
       { id: 'bevel', label: 'Round edges', combos: ['B'] },
       { id: 'hollow', label: 'Hollow', combos: ['K'] },
       { id: 'mirror', label: 'Mirror', combos: ['X'] },
+      { id: 'new', label: 'New project', combos: ['Ctrl+N'] },
+      { id: 'open', label: 'Open project', combos: ['Ctrl+O'] },
       { id: 'save', label: 'Save project', combos: ['Ctrl+S'] },
+      { id: 'saveAs', label: 'Save project as', combos: ['Ctrl+Shift+S'] },
       { id: 'export', label: 'Export', combos: ['Ctrl+E'] },
       { id: 'nudgeLeft', label: 'Nudge left', combos: ['ArrowLeft'] },
       { id: 'nudgeRight', label: 'Nudge right', combos: ['ArrowRight'] },
@@ -442,6 +446,17 @@
       const [xrayMode, setXrayMode] = useState(false);
       const [stackMode, setStackMode] = useState('top'); // 'top' | 'below' | 'bed'
       const [handPanMode, setHandPanMode] = useState(false);
+      // File menu and the open project
+      const [docName, setDocName] = useState('Untitled');
+      const [docPath, setDocPath] = useState('');
+      const [docDirty, setDocDirty] = useState(false);
+      const [fileMenuOpen, setFileMenuOpen] = useState(false);
+      const [recentFiles, setRecentFiles] = useState([]);
+      const [unsavedAsk, setUnsavedAsk] = useState(null);
+      const docMountedRef = useRef(false);
+      const docQuietRef = useRef(false);
+      const docRef = useRef({ dirty: false, path: '', name: 'Untitled' });
+      docRef.current = { dirty: docDirty, path: docPath, name: docName };
       const [camSettings, setCamSettings] = useState(() => {
         const base = { zoomSpeed: 1, panSpeed: 1 };
         try {
@@ -657,6 +672,8 @@
       // Three.js Refs
       const mountRef = useRef(null);
       const fileInputRef = useRef(null);
+      const projectInputRef = useRef(null);
+      const closeGuardRef = useRef(null);
       const aiImageInputRef = useRef(null);
       const importBytesRef = useRef(async () => null);
       const keyLightRef = useRef(null);
@@ -740,6 +757,38 @@
         return () => { live = false; };
       }, [aiSettings.providerId]);
 
+      // Any change to the plate marks the project as unsaved. Loading a project or starting a new one sets docQuietRef first,
+      // so that the very change that loaded it does not count.
+      useEffect(() => {
+        if (!docMountedRef.current) { docMountedRef.current = true; return; }
+        if (docQuietRef.current) { docQuietRef.current = false; return; }
+        setDocDirty(true);
+      }, [parts, bedKey]);
+
+      useEffect(() => {
+        if (!fileMenuOpen) return undefined;
+        const onEsc = (e) => { if (e.key === 'Escape') setFileMenuOpen(false); };
+        window.addEventListener('keydown', onEsc);
+        return () => window.removeEventListener('keydown', onEsc);
+      }, [fileMenuOpen]);
+
+      useEffect(() => {
+        document.title = (docDirty ? '\u2022 ' : '') + docName + ' \u2014 SnapPart 3D';
+      }, [docName, docDirty]);
+
+      useEffect(() => {
+        refreshRecent();
+        const desktop = window.SnapPartDesktop;
+        let live = true;
+        let off = null;
+        if (desktop && desktop.isTauri() && desktop.onCloseRequested) {
+          desktop.onCloseRequested((event) => (closeGuardRef.current ? closeGuardRef.current(event) : undefined)).then((unlisten) => {
+            if (live) off = unlisten; else if (unlisten) unlisten();
+          });
+        }
+        return () => { live = false; if (off) off(); };
+      }, []);
+
       useEffect(() => {
         document.documentElement.dataset.lastToast = toastMsg || '';
         document.documentElement.dataset.partCount = String(parts.length);
@@ -765,7 +814,6 @@
             actions.assignShortcut && actions.assignShortcut(captureRef.current, combo);
             return;
           }
-          if (typingTarget(e.target)) return;
           const combo = eventCombo(e);
           if (!combo) return;
           const map = shortcutMapRef.current || {};
@@ -775,6 +823,9 @@
             if ((map[action.id] || []).indexOf(combo) >= 0) actionId = action.id;
           });
           if (!actionId) return;
+          // New, Open and Save work from inside a number box too.
+          const fileAction = actionId === 'new' || actionId === 'open' || actionId === 'save' || actionId === 'saveAs';
+          if (typingTarget(e.target) && !fileAction) return;
           if (e.repeat && actionId !== 'undo' && actionId !== 'redo' && actionId.indexOf('nudge') !== 0) return;
           e.preventDefault();
           if (actions.runShortcut) actions.runShortcut(actionId, e);
@@ -3854,20 +3905,242 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         showToast('Laid the selection flat on the bed');
       };
 
-      const saveProject = async () => {
+      // =========================================================================
+      // PROJECT FILES: New, Open, Save, Save As, Recent, Exit
+      // =========================================================================
+
+      const PROJECT_FORMAT = 'snappart-3d-project';
+      const projectStem = (name) => String(name || 'SnapPart3D_Project').replace(/\.(snappart|json)$/i, '') || 'SnapPart3D_Project';
+
+      const buildProjectBytes = () => {
         const live = stateRef.current;
-        const payload = JSON.stringify({
-          format: 'snappart-project',
-          version: 1,
+        const cam = camStateRef.current;
+        const project = {
+          format: PROJECT_FORMAT,
+          version: 2,
+          app: APP_VERSION,
+          savedAt: new Date().toISOString(),
           bedKey: live.bedKey,
           unit: live.unit,
-          parts: JSON.parse(snapshotParts(live.parts))
-        });
-        try {
-          await saveBytes('SnapPart3D_Project.json', new TextEncoder().encode(payload), 'application/json', [{ name: 'SnapPart project', extensions: ['json'] }]);
-        } catch (err) {
-          showToast(err && err.message ? String(err.message) : 'Could not save the project.');
+          parts: JSON.parse(snapshotParts(live.parts)),
+          selectedIds: live.selectedIds.slice(),
+          tools: {
+            active: live.activeTool,
+            add: live.addParams, stretch: live.stretchParams, rotate: live.rotateParams, cut: live.cutParams,
+            hole: live.holeParams, thread: live.threadParams, indent: live.indentParams,
+            bevel: live.bevelParams, hollow: live.hollowParams,
+          },
+          view: {
+            theme: live.theme, showGrid: live.showGrid, gridSpacing: live.gridSpacing, xrayMode: live.xrayMode,
+            magnetSnap: live.magnetSnap, safeMode: live.safeMode, stackMode: live.stackMode,
+            camera: { target: [cam.target.x, cam.target.y, cam.target.z], radius: cam.radius, theta: cam.theta, phi: cam.phi },
+          },
+        };
+        return new TextEncoder().encode(JSON.stringify(project));
+      };
+
+      const refreshRecent = async () => {
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri() && desktop.recentProjects) {
+          setRecentFiles(await desktop.recentProjects());
         }
+      };
+
+      const markSaved = (name, path) => {
+        setDocName(name);
+        setDocPath(path || '');
+        setDocDirty(false);
+        docRef.current = { dirty: false, path: path || '', name };
+      };
+
+      // Replace the whole scene. history, selection, tool settings and the camera come with it.
+      const applyProject = (data, name, path) => {
+        const cleanParts = (data.parts || []).filter((part) => part && typeof part === 'object' && part.id && part.w > 0 && part.d > 0 && part.h > 0);
+        historyRef.current = [{ id: ++historySeq.current, label: 'Opened ' + name, icon: '●', parts: JSON.stringify(cleanParts) }];
+        cursorRef.current = 0;
+        gestureRef.current = null;
+        keepRef.current = false;
+        restoreRef.current = true;
+        notePartIds(cleanParts);
+        docQuietRef.current = true;
+        setParts(cleanParts);
+        const known = new Set(cleanParts.map((part) => part.id));
+        setSelectedIds((data.selectedIds || []).filter((id) => known.has(id)));
+        if (data.bedKey && PRINTER_BEDS[data.bedKey]) setBedKey(data.bedKey);
+        if (data.unit === 'in' || data.unit === 'mm') setUnit(data.unit);
+        const tools = data.tools || {};
+        const merge = (setter, saved) => { if (saved && typeof saved === 'object') setter(prev => ({ ...prev, ...saved })); };
+        merge(setAddParams, tools.add); merge(setStretchParams, tools.stretch); merge(setRotateParams, tools.rotate);
+        merge(setCutParams, tools.cut); merge(setHoleParams, tools.hole); merge(setThreadParams, tools.thread);
+        merge(setIndentParams, tools.indent); merge(setBevelParams, tools.bevel); merge(setHollowParams, tools.hollow);
+        if (typeof tools.active === 'string' && tools.active) setActiveTool(tools.active);
+        const view = data.view || {};
+        if (typeof view.theme === 'string') setTheme(view.theme);
+        if (typeof view.showGrid === 'boolean') setShowGrid(view.showGrid);
+        if (typeof view.xrayMode === 'boolean') setXrayMode(view.xrayMode);
+        if (typeof view.magnetSnap === 'boolean') setMagnetSnap(view.magnetSnap);
+        if (typeof view.safeMode === 'boolean') setSafeMode(view.safeMode);
+        if (typeof view.stackMode === 'string') setStackMode(view.stackMode);
+        if (view.gridSpacing > 0) setGridSpacing(view.gridSpacing);
+        if (view.camera && Array.isArray(view.camera.target)) {
+          const c = camStateRef.current;
+          clearCamGoal();
+          c.target.set(+view.camera.target[0] || 0, +view.camera.target[1] || 0, +view.camera.target[2] || 0);
+          c.radius = +view.camera.radius || c.radius;
+          c.theta = +view.camera.theta || 0;
+          c.phi = +view.camera.phi || c.phi;
+          updateCamera();
+        }
+        publishHistory();
+        markSaved(name, path);
+      };
+
+      const loadProjectBytes = (name, path, bytes) => {
+        let data;
+        try {
+          data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+        } catch (err) {
+          showToast('That file is not a SnapPart project.');
+          return false;
+        }
+        const known = data && (data.format === PROJECT_FORMAT || data.format === 'snappart-project');
+        if (!known || !Array.isArray(data.parts)) {
+          showToast('That file is not a SnapPart project.');
+          return false;
+        }
+        if (data.version > 2) {
+          showToast('That project was made by a newer SnapPart. Update the app to open it.');
+          return false;
+        }
+        applyProject(data, name, path);
+        showToast('Opened ' + name);
+        return true;
+      };
+
+      // Ask before throwing away unsaved work. Resolves true when it is fine to go on.
+      const needsSave = () => {
+        const doc = docRef.current;
+        return doc.dirty && (stateRef.current.parts.length > 0 || !!doc.path);
+      };
+      const askUnsaved = (action) => new Promise((resolve) => {
+        setUnsavedAsk({ action, resolve });
+      });
+      const confirmDiscard = async (action) => {
+        if (!needsSave()) return true;
+        const answer = await askUnsaved(action);
+        setUnsavedAsk(null);
+        if (answer === 'cancel') return false;
+        if (answer === 'save') return await saveProject(false);
+        return true;
+      };
+
+      const saveProject = async (asNew) => {
+        if (!window.SnapPartMesh || !stateRef.current.parts) return false;
+        const bytes = buildProjectBytes();
+        const stem = projectStem(docRef.current.name === 'Untitled' ? 'SnapPart3D_Project' : docRef.current.name);
+        const desktop = window.SnapPartDesktop;
+        try {
+          if (desktop && desktop.isTauri()) {
+            const path = await desktop.saveProject(stem + '.snappart', bytes, { reuse: !asNew && !!docRef.current.path });
+            if (!path) return false;
+            const label = String(path).split(/[/\\]/).pop();
+            markSaved(label, path);
+            showToast('Saved ' + label);
+            refreshRecent();
+            return true;
+          }
+          const blob = new Blob([bytes], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = stem + '.snappart';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+          markSaved(stem + '.snappart', '');
+          showToast('Saved ' + stem + '.snappart');
+          return true;
+        } catch (err) {
+          showToast(err && err.message ? String(err.message) : (typeof err === 'string' ? err : 'Could not save the project.'));
+          return false;
+        }
+      };
+
+      const newProject = async () => {
+        setFileMenuOpen(false);
+        if (!(await confirmDiscard('start a new project'))) return;
+        historyRef.current = [{ id: ++historySeq.current, label: 'Empty plate', icon: '●', parts: '[]' }];
+        cursorRef.current = 0;
+        gestureRef.current = null;
+        keepRef.current = false;
+        restoreRef.current = true;
+        docQuietRef.current = true;
+        setParts([]);
+        setSelectedIds([]);
+        setActiveTool('select');
+        setCameraPreset('iso');
+        publishHistory();
+        markSaved('Untitled', '');
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri()) desktop.forgetProject();
+        showToast('New project');
+      };
+
+      const openProjectFile = async (recentPath) => {
+        setFileMenuOpen(false);
+        if (!(await confirmDiscard('open another project'))) return;
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri()) {
+          try {
+            const picked = await desktop.openProject(recentPath || null);
+            if (picked) {
+              loadProjectBytes(picked.name, picked.path, picked.bytes);
+              refreshRecent();
+            }
+          } catch (err) {
+            showToast(err && err.message ? String(err.message) : (typeof err === 'string' ? err : 'Could not open that project.'));
+            refreshRecent();
+          }
+          return;
+        }
+        if (projectInputRef.current) projectInputRef.current.click();
+      };
+
+      const handleProjectFile = async (e) => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+          loadProjectBytes(file.name, '', new Uint8Array(await file.arrayBuffer()));
+        } catch (err) {
+          showToast('Could not read that file.');
+        }
+      };
+
+      const exitApp = async () => {
+        setFileMenuOpen(false);
+        if (!(await confirmDiscard('exit'))) return;
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri()) {
+          try { await desktop.destroyWindow(); } catch (err) { showToast('Could not close the window.'); }
+          return;
+        }
+        window.__snappartExitRequested = true;
+        showToast('Close this browser tab to exit.');
+        try { window.close(); } catch (err) { /* the browser decides */ }
+      };
+
+      // The window's close button asks too. Everything it needs is read from refs, so one listener is enough.
+      closeGuardRef.current = async (event) => {
+        if (!needsSave()) return;
+        event.preventDefault();
+        const answer = await askUnsaved('close');
+        setUnsavedAsk(null);
+        if (answer === 'cancel') return;
+        if (answer === 'save' && !(await saveProject(false))) return;
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.destroyWindow) await desktop.destroyWindow();
       };
 
       const persistShortcuts = (next) => {
@@ -3953,7 +4226,10 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         else if (actionId === 'bevel') setActiveTool('bevel');
         else if (actionId === 'hollow') setActiveTool('hollow');
         else if (actionId === 'mirror') setActiveTool('mirror');
-        else if (actionId === 'save') saveProject();
+        else if (actionId === 'new') newProject();
+        else if (actionId === 'open') openProjectFile();
+        else if (actionId === 'save') saveProject(false);
+        else if (actionId === 'saveAs') saveProject(true);
         else if (actionId === 'export') setShowExportModal(true);
         else if (actionId === 'nudgeLeft') nudgeSelected(-1, 0);
         else if (actionId === 'nudgeRight') nudgeSelected(1, 0);
@@ -4173,6 +4449,20 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
       return (
         <div className="h-screen w-screen flex flex-col bg-[#080c14] text-slate-100 overflow-hidden" onClick={() => contextMenu && setContextMenu(null)}>
           <input ref={fileInputRef} data-testid="file-input" type="file" accept=".stl,.3mf,.obj,model/stl,model/3mf" onChange={handleImportFile} className="hidden" />
+          <input ref={projectInputRef} data-testid="project-input" type="file" accept=".snappart,.json,application/json" onChange={handleProjectFile} className="hidden" />
+          {unsavedAsk && (
+            <div data-testid="unsaved-dialog" className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+              <div role="dialog" aria-modal="true" className="w-full max-w-sm glass-panel border border-slate-600 rounded-2xl p-5 shadow-2xl space-y-3">
+                <div className="text-sm font-bold text-white">Save changes to {docName}?</div>
+                <p className="text-xs text-slate-300">You have unsaved changes. Do you want to save them before you {unsavedAsk.action}?</p>
+                <div className="flex flex-wrap justify-end gap-2 pt-1">
+                  <button data-testid="unsaved-cancel" autoFocus onClick={() => unsavedAsk.resolve('cancel')} className="px-3 py-1.5 rounded-lg border border-slate-600 text-slate-200 text-xs hover:bg-slate-800">Cancel</button>
+                  <button data-testid="unsaved-discard" onClick={() => unsavedAsk.resolve('discard')} className="px-3 py-1.5 rounded-lg border border-rose-500/70 text-rose-200 text-xs hover:bg-rose-950/50">Don't save</button>
+                  <button data-testid="unsaved-save" onClick={() => unsavedAsk.resolve('save')} className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold">Save</button>
+                </div>
+              </div>
+            </div>
+          )}
           <input ref={aiImageInputRef} data-testid="ai-image" type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden" onChange={(e) => {
             const file = e.target.files && e.target.files[0];
             if (!file) return;
@@ -4197,6 +4487,63 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   <div className="text-sm font-bold tracking-tight text-white leading-none">SnapPart 3D</div>
                   <div className="text-[10px] text-sky-400 font-medium mt-0.5">Zero-Guesswork CAD</div>
                 </div>
+              </div>
+
+              <div className="relative">
+                <button
+                  data-testid="menu-file"
+                  aria-haspopup="menu"
+                  aria-expanded={fileMenuOpen}
+                  onClick={() => { setFileMenuOpen(o => !o); refreshRecent(); }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${fileMenuOpen ? 'bg-sky-500/20 text-sky-200 border-sky-500/50' : 'bg-slate-950 text-slate-200 border-slate-800 hover:text-white hover:bg-slate-800'}`}
+                >
+                  File
+                </button>
+                {fileMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setFileMenuOpen(false)}></div>
+                    <div data-testid="file-menu" role="menu" className="absolute left-0 top-full mt-1.5 z-50 w-72 glass-panel border border-slate-700 rounded-2xl shadow-2xl py-1.5 text-xs">
+                      {(() => {
+                        const hint = (id) => (shortcutMap[id] || [])[0] || '';
+                        const item = (testid, label, onClick, shortcutId, disabled) => (
+                          <button key={testid} role="menuitem" data-testid={testid} disabled={disabled} onClick={onClick} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-3 disabled:opacity-40">
+                            <span>{label}</span><span className="text-[10px] text-slate-500 font-mono-num">{shortcutId ? hint(shortcutId) : ''}</span>
+                          </button>
+                        );
+                        const isDesktop = !!(window.SnapPartDesktop && window.SnapPartDesktop.isTauri());
+                        return (
+                          <>
+                            {item('file-new', 'New', () => newProject(), 'new')}
+                            {item('file-open', 'Open...', () => openProjectFile(), 'open')}
+                            <div className="my-1 border-t border-slate-800"></div>
+                            {item('file-save', 'Save', () => { setFileMenuOpen(false); saveProject(false); }, 'save')}
+                            {item('file-saveas', 'Save As...', () => { setFileMenuOpen(false); saveProject(true); }, 'saveAs')}
+                            <div className="my-1 border-t border-slate-800"></div>
+                            {item('file-import', 'Import STL, 3MF, OBJ...', () => { setFileMenuOpen(false); requestImport(); }, 'import')}
+                            {item('file-export-stl', 'Export STL...', () => { setFileMenuOpen(false); downloadSTL(); })}
+                            {item('file-export-3mf', 'Export 3MF...', () => { setFileMenuOpen(false); download3MF(); })}
+                            <div className="my-1 border-t border-slate-800"></div>
+                            <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-slate-500">Recent Files</div>
+                            <div data-testid="recent-files">
+                              {recentFiles.length === 0 && (
+                                <div className="px-3 py-1.5 text-slate-500">{isDesktop ? 'No recent projects yet' : 'Recent files are kept by the desktop app'}</div>
+                              )}
+                              {recentFiles.map((file, index) => (
+                                <button key={file.path} role="menuitem" data-testid={'recent-' + index} title={file.path} onClick={() => openProjectFile(file.path)} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200 truncate">{file.name}</button>
+                              ))}
+                            </div>
+                            <div className="my-1 border-t border-slate-800"></div>
+                            {item('file-exit', 'Exit', () => exitApp())}
+                          </>
+                        );
+                      })()}
+                    </div>
+                  </>
+                )}
+              </div>
+              <div data-testid="doc-name" title={docPath || docName} className="hidden lg:flex items-center gap-1 max-w-[150px] text-[11px] text-slate-300">
+                <span className="truncate">{docName}</span>
+                {docDirty && <span data-testid="doc-dirty" className="text-amber-400" title="Unsaved changes">●</span>}
               </div>
 
               <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5">

@@ -436,5 +436,45 @@ describe('SnapPart 3D packaged app', () => {
       throw new Error('docked panels did not resize together ' + JSON.stringify({ before: dockBefore, after: dockAfter }));
     }
     await shot('docked-panels');
+
+    // File menu in the real app: Save As writes a project file, New clears the plate, Recent Files opens it again,
+    // and Ctrl+S saves to the same file without a dialog.
+    const projectFile = path.join(outDir, 'SnapPart3D_Project.snappart');
+    const partsBeforeSave = await partCount();
+    if (partsBeforeSave < 1) throw new Error('no parts to save as a project');
+    const projectDialog = armDialog('Save', path.join(shotDir, 'dialog-save-project.png'));
+    await clickId('menu-file');
+    await shot('file-menu');
+    await clickId('file-saveas');
+    await waitExit(projectDialog);
+    await browser.waitUntil(() => fs.existsSync(projectFile) && fs.statSync(projectFile).size > 200, {
+      timeout: 15000,
+      timeoutMsg: 'The project file was not written',
+    });
+    const savedProject = JSON.parse(fs.readFileSync(projectFile, 'utf8'));
+    if (savedProject.format !== 'snappart-3d-project' || savedProject.parts.length !== partsBeforeSave) {
+      throw new Error('project file content is wrong: ' + savedProject.format + ' ' + savedProject.parts.length + ' parts, expected ' + partsBeforeSave);
+    }
+    const stillDirty = await browser.execute(() => !!document.querySelector('[data-testid="doc-dirty"]'));
+    if (stillDirty) throw new Error('the project is still marked unsaved after Save As');
+    await clickId('menu-file');
+    await clickId('file-new');
+    await waitCount(0);
+    await clickId('menu-file');
+    await $('[data-testid="recent-0"]').waitForDisplayed({ timeout: 10000 });
+    await clickId('recent-0');
+    await waitCount(partsBeforeSave);
+    await shot('project-reopened');
+    const reopenedName = await $('[data-testid="doc-name"]').getText();
+    if (reopenedName.indexOf('SnapPart3D_Project.snappart') < 0) throw new Error('document name after reopening was ' + reopenedName);
+    await clickId('tool-add');
+    await clickId('add-shape');
+    await waitCount(partsBeforeSave + 1);
+    await browser.execute(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }));
+    });
+    await browser.waitUntil(() => {
+      try { return JSON.parse(fs.readFileSync(projectFile, 'utf8')).parts.length === partsBeforeSave + 1; } catch (err) { return false; }
+    }, { timeout: 15000, timeoutMsg: 'Ctrl+S did not write to the same project file' });
   });
 });

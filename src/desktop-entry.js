@@ -1,6 +1,7 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { readFile } from '@tauri-apps/plugin-fs';
 import { invoke, Channel } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 
 function isTauri() {
   return typeof globalThis !== 'undefined' && !!globalThis.__TAURI_INTERNALS__;
@@ -175,6 +176,74 @@ async function saveBytes(defaultName, bytes, filters) {
   return chosen;
 }
 
+// Project files. Rust remembers the project the person last opened or saved, so a plain Save writes there again
+// without a dialog. The page never names a path to write; it can only ask to open a file from the recent list.
+async function saveProject(defaultName, bytes, opts) {
+  if (!isTauri()) return null;
+  const options = opts || {};
+  let chosen = null;
+  if (options.reuse) {
+    chosen = await invoke('reuse_saved_path');
+  }
+  if (!chosen) {
+    chosen = await invoke('pick_export_path', {
+      defaultName: String(defaultName || 'SnapPart3D_Project.snappart'),
+      filterName: 'SnapPart project',
+      extensions: ['snappart'],
+    });
+  }
+  if (!chosen) return null;
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  await invoke('write_export', data);
+  return chosen;
+}
+
+async function openProject(path) {
+  if (!isTauri()) return null;
+  const reply = await invoke('open_project', { path: path || null });
+  const bytes = reply instanceof ArrayBuffer ? new Uint8Array(reply) : new Uint8Array(reply || []);
+  if (!bytes.length) return null;
+  const where = await invoke('last_project_path');
+  return { name: fileName(where || 'project.snappart'), path: where || '', bytes };
+}
+
+async function recentProjects() {
+  if (!isTauri()) return [];
+  try {
+    const list = await invoke('recent_projects');
+    return Array.isArray(list) ? list.map((item) => ({ path: String(item), name: fileName(item) })) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+async function forgetProject() {
+  if (!isTauri()) return;
+  try { await invoke('forget_project'); } catch (err) { /* nothing was remembered */ }
+}
+
+// The window's close button. The page can hold the close while it asks about unsaved changes.
+async function onCloseRequested(handler) {
+  if (!isTauri()) return () => {};
+  try {
+    return await getCurrentWindow().onCloseRequested(handler);
+  } catch (err) {
+    return () => {};
+  }
+}
+
+async function closeWindow() {
+  if (!isTauri()) return false;
+  await getCurrentWindow().close();
+  return true;
+}
+
+async function destroyWindow() {
+  if (!isTauri()) return false;
+  await getCurrentWindow().destroy();
+  return true;
+}
+
 async function openFile() {
   if (!isTauri()) return null;
   const path = await open({
@@ -226,6 +295,13 @@ globalThis.SnapPartDesktop = {
   testConfig,
   saveBytes,
   openFile,
+  saveProject,
+  openProject,
+  recentProjects,
+  forgetProject,
+  onCloseRequested,
+  closeWindow,
+  destroyWindow,
   keySet,
   keyGet,
   keyClear,
