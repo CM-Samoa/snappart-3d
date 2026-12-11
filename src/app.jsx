@@ -145,6 +145,98 @@
     // MAIN SNAPBUILD 3D APPLICATION
     // =========================================================================
 
+    const SHORTCUT_ACTIONS = [
+      { id: 'undo', label: 'Undo', combos: ['Ctrl+Z'] },
+      { id: 'redo', label: 'Redo', combos: ['Ctrl+Y', 'Ctrl+Shift+Z'] },
+      { id: 'copy', label: 'Copy', combos: ['Ctrl+C'] },
+      { id: 'paste', label: 'Paste', combos: ['Ctrl+V'] },
+      { id: 'duplicate', label: 'Duplicate', combos: ['Ctrl+D'] },
+      { id: 'selectAll', label: 'Select all', combos: ['Ctrl+A'] },
+      { id: 'cancel', label: 'Deselect or cancel the tool', combos: ['Esc'] },
+      { id: 'delete', label: 'Delete', combos: ['Delete', 'Backspace'] },
+      { id: 'apply', label: 'Apply', combos: ['Enter'] },
+      { id: 'move', label: 'Move', combos: ['M', 'W'] },
+      { id: 'rotate', label: 'Rotate', combos: ['R', 'E'] },
+      { id: 'scale', label: 'Scale', combos: ['S'] },
+      { id: 'frame', label: 'Frame selection', combos: ['F'] },
+      { id: 'viewTop', label: 'Top view', combos: ['1', 'Numpad1'] },
+      { id: 'viewFront', label: 'Front view', combos: ['2', 'Numpad2'] },
+      { id: 'viewRight', label: 'Right view', combos: ['3', 'Numpad3'] },
+      { id: 'viewIso', label: 'Isometric view', combos: ['4', 'Numpad4'] },
+      { id: 'combine', label: 'Combine', combos: ['Ctrl+G'] },
+      { id: 'hole', label: 'Hole', combos: ['H'] },
+      { id: 'cut', label: 'Cut / split', combos: ['C'] },
+      { id: 'indent', label: 'Indent', combos: ['I'] },
+      { id: 'bevel', label: 'Round edges', combos: ['B'] },
+      { id: 'hollow', label: 'Hollow', combos: ['K'] },
+      { id: 'mirror', label: 'Mirror', combos: ['X'] },
+      { id: 'save', label: 'Save project', combos: ['Ctrl+S'] },
+      { id: 'export', label: 'Export', combos: ['Ctrl+E'] },
+      { id: 'nudgeLeft', label: 'Nudge left', combos: ['ArrowLeft'] },
+      { id: 'nudgeRight', label: 'Nudge right', combos: ['ArrowRight'] },
+      { id: 'nudgeForward', label: 'Nudge forward', combos: ['ArrowUp'] },
+      { id: 'nudgeBack', label: 'Nudge back', combos: ['ArrowDown'] },
+      { id: 'nudgeLeftBig', label: 'Nudge left, large step', combos: ['Shift+ArrowLeft'] },
+      { id: 'nudgeRightBig', label: 'Nudge right, large step', combos: ['Shift+ArrowRight'] },
+      { id: 'nudgeForwardBig', label: 'Nudge forward, large step', combos: ['Shift+ArrowUp'] },
+      { id: 'nudgeBackBig', label: 'Nudge back, large step', combos: ['Shift+ArrowDown'] },
+      { id: 'layFlat', label: 'Lay flat', combos: ['L'] },
+      { id: 'import', label: 'Import', combos: ['Ctrl+I'] },
+      { id: 'cheat', label: 'Shortcut cheat sheet', combos: ['?'] }
+    ];
+
+    function defaultShortcutMap() {
+      const map = {};
+      SHORTCUT_ACTIONS.forEach((action) => { map[action.id] = action.combos.slice(); });
+      return map;
+    }
+
+    function loadShortcutMap() {
+      const map = defaultShortcutMap();
+      try {
+        const saved = JSON.parse(localStorage.getItem('snappart.shortcuts') || 'null');
+        if (!saved || typeof saved !== 'object') return map;
+        SHORTCUT_ACTIONS.forEach((action) => {
+          if (Array.isArray(saved[action.id])) map[action.id] = saved[action.id].map(String);
+        });
+      } catch (err) { /* keep defaults */ }
+      return map;
+    }
+
+    function eventCombo(e) {
+      const key = e.key;
+      if (!key || key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta') return '';
+      const mods = [];
+      if (e.ctrlKey || e.metaKey) mods.push('Ctrl');
+      if (e.altKey) mods.push('Alt');
+      let main = key;
+      if (e.code && e.code.indexOf('Numpad') === 0) main = e.code;
+      else if (main === ' ') main = 'Space';
+      else if (main === 'Escape') main = 'Esc';
+      else if (main.length === 1) main = main.toUpperCase();
+      if (e.shiftKey && main !== '?') mods.push('Shift');
+      return mods.concat(main).join('+');
+    }
+
+    function snapshotParts(parts) {
+      return JSON.stringify(parts || [], (key, value) => (ArrayBuffer.isView(value) ? Array.from(value) : value));
+    }
+
+    function sceneStamp(parts) {
+      return (parts || []).map((part) => ({
+        id: part.id,
+        name: part.name,
+        shape: part.shape,
+        x: part.x, y: part.y, z: part.z,
+        rx: part.rx || 0, ry: part.ry || 0, rz: part.rz || 0,
+        w: part.w, h: part.h, d: part.d,
+        features: (part.features || []).length,
+        indents: (part.indents || []).length,
+        hollow: part.hollow ? part.hollow.mode : '',
+        tris: part.mesh && part.mesh.indices ? part.mesh.indices.length / 3 : 0
+      }));
+    }
+
     function SnapBuildApp() {
       const [theme, setTheme] = useState('slate'); // 'slate' | 'daylight' | 'blueprint'
       const [unit, setUnit] = useState('mm');
@@ -194,8 +286,29 @@
 
       const [parts, setParts] = useState([]);
       const [selectedIds, setSelectedIds] = useState([]);
-      const [undoStack, setUndoStack] = useState([]);
-      const [redoStack, setRedoStack] = useState([]);
+      const historySeq = useRef(1);
+      const historyRef = useRef([{ id: 1, label: 'Empty plate', icon: '●', parts: '[]' }]);
+      const cursorRef = useRef(0);
+      const gestureRef = useRef(null);
+      const keepRef = useRef(false);
+      const restoreRef = useRef(false);
+      const [historyTick, setHistoryTick] = useState(0);
+      const [historyLimit, setHistoryLimit] = useState(() => {
+        const saved = Number(localStorage.getItem('snappart.historyLimit'));
+        return saved >= 10 && saved <= 300 ? saved : 80;
+      });
+      const limitRef = useRef(historyLimit);
+      limitRef.current = historyLimit;
+      const [shortcutMap, setShortcutMap] = useState(loadShortcutMap);
+      const shortcutMapRef = useRef(shortcutMap);
+      shortcutMapRef.current = shortcutMap;
+      const [shortcutsOpen, setShortcutsOpen] = useState(false);
+      const [cheatOpen, setCheatOpen] = useState(false);
+      const [captureId, setCaptureId] = useState(null);
+      const [shortcutConflict, setShortcutConflict] = useState(null);
+      const captureRef = useRef(null);
+      captureRef.current = captureId;
+      const clipboardRef = useRef([]);
 
       const [toastMsg, setToastMsg] = useState(null);
       const [snapHud, setSnapHud] = useState(null);
@@ -319,7 +432,7 @@
         theme, unit, bedKey, magnetSnap, safeMode, showGrid, gridSpacing, xrayMode,
         stackMode, handPanMode, activeTool, parts, selectedIds,
         stretchParams, rotateParams, cutParams, holeParams, indentParams, bevelParams, hollowParams,
-        addParams, showExportModal, aiSettingsOpen, aiSettings, aiKey, aiImage
+        addParams, showExportModal, aiSettingsOpen, shortcutsOpen, cheatOpen, aiSettings, aiKey, aiImage
       };
 
       // Sync body CSS class & Three.js scene background when theme mood changes
@@ -379,22 +492,46 @@
           const tag = el.tagName;
           return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
         };
-        const onKey = (e) => {
-          if (e.key === 'Delete' || e.key === 'Backspace') {
-            if (typingTarget(e.target)) return;
+        const onKeyDown = (e) => {
+          const actions = actionsRef.current;
+          if (captureRef.current) {
+            const combo = eventCombo(e);
+            if (!combo) return;
             e.preventDefault();
-            if (actionsRef.current.deleteSelected) actionsRef.current.deleteSelected();
+            e.stopPropagation();
+            if (combo === 'Esc') {
+              actions.cancelCapture && actions.cancelCapture();
+              return;
+            }
+            actions.assignShortcut && actions.assignShortcut(captureRef.current, combo);
             return;
           }
-          if (e.key === 'Enter') {
-            if (typingTarget(e.target)) return;
-            if (e.target && e.target.closest && e.target.closest('button')) return;
-            e.preventDefault();
-            if (actionsRef.current.applyContext) actionsRef.current.applyContext();
+          if (typingTarget(e.target)) return;
+          const combo = eventCombo(e);
+          if (!combo) return;
+          const map = shortcutMapRef.current || {};
+          let actionId = '';
+          SHORTCUT_ACTIONS.forEach((action) => {
+            if (actionId) return;
+            if ((map[action.id] || []).indexOf(combo) >= 0) actionId = action.id;
+          });
+          if (!actionId) return;
+          if (e.repeat && actionId !== 'undo' && actionId !== 'redo' && actionId.indexOf('nudge') !== 0) return;
+          e.preventDefault();
+          if (actions.runShortcut) actions.runShortcut(actionId, e);
+        };
+        const onKeyUp = (e) => {
+          if (!e.key || e.key.indexOf('Arrow') !== 0) return;
+          if (actionsRef.current.closeHistory) {
+            setTimeout(() => actionsRef.current.closeHistory && actionsRef.current.closeHistory(), 0);
           }
         };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
+        window.addEventListener('keydown', onKeyDown);
+        window.addEventListener('keyup', onKeyUp);
+        return () => {
+          window.removeEventListener('keydown', onKeyDown);
+          window.removeEventListener('keyup', onKeyUp);
+        };
       }, []);
 
       const primaryPart = parts.find(p => p.id === selectedIds[selectedIds.length - 1]) || null;
@@ -599,36 +736,102 @@
       // UNDO / REDO & SAMPLE SCENE
       // =========================================================================
 
-      const pushUndo = useCallback(() => {
-        setUndoStack(prev => [...prev.slice(-29), JSON.stringify(stateRef.current.parts)]);
-        setRedoStack([]);
-      }, []);
+      const publishHistory = useCallback(() => setHistoryTick((n) => n + 1), []);
 
-      const undo = () => {
-        if (!undoStack.length) return;
-        const last = undoStack[undoStack.length - 1];
-        setRedoStack(prev => [...prev, JSON.stringify(parts)]);
-        setUndoStack(prev => prev.slice(0, -1));
-        const restored = JSON.parse(last);
-        setParts(restored);
-        setSelectedIds(restored.length ? [restored[0].id] : []);
-        showToast('Undid last action');
+      const notePartIds = (list) => {
+        (list || []).forEach((part) => {
+          const n = Number(String(part.id || '').replace(/\D/g, ''));
+          if (n >= idCounterRef.current) idCounterRef.current = n + 1;
+        });
       };
 
-      const redo = () => {
-        if (!redoStack.length) return;
-        const next = redoStack[redoStack.length - 1];
-        setUndoStack(prev => [...prev, JSON.stringify(parts)]);
-        setRedoStack(prev => prev.slice(0, -1));
-        const restored = JSON.parse(next);
+      const openHistoryStep = useCallback((label, icon, keep) => {
+        if (gestureRef.current && keepRef.current && keep) return;
+        if (cursorRef.current < historyRef.current.length - 1) {
+          historyRef.current = historyRef.current.slice(0, cursorRef.current + 1);
+        }
+        const id = ++historySeq.current;
+        const step = { id, label: label || 'Edit', icon: icon || '•', parts: snapshotParts(stateRef.current.parts) };
+        let next = historyRef.current.concat(step);
+        const limit = limitRef.current || 80;
+        if (next.length > limit) next = next.slice(next.length - limit);
+        historyRef.current = next;
+        cursorRef.current = next.length - 1;
+        gestureRef.current = { id };
+        keepRef.current = !!keep;
+        publishHistory();
+      }, [publishHistory]);
+
+      const pushUndo = useCallback((label, icon, keep) => {
+        openHistoryStep(label, icon, keep);
+      }, [openHistoryStep]);
+
+      const closeHistory = useCallback(() => {
+        const gesture = gestureRef.current;
+        keepRef.current = false;
+        if (!gesture) return;
+        const steps = historyRef.current;
+        const index = steps.findIndex((step) => step.id === gesture.id);
+        const prev = index > 0 ? steps[index - 1] : null;
+        if (index >= 0 && prev && steps[index].parts === prev.parts) {
+          historyRef.current = steps.filter((step) => step.id !== gesture.id);
+          cursorRef.current = historyRef.current.length - 1;
+        }
+        gestureRef.current = null;
+        publishHistory();
+      }, [publishHistory]);
+
+      const scrubHistory = useCallback((index) => {
+        const steps = historyRef.current;
+        if (index < 0 || index >= steps.length || index === cursorRef.current) return;
+        gestureRef.current = null;
+        keepRef.current = false;
+        cursorRef.current = index;
+        restoreRef.current = true;
+        const restored = JSON.parse(steps[index].parts);
+        notePartIds(restored);
         setParts(restored);
-        setSelectedIds(restored.length ? [restored[0].id] : []);
-        showToast('Redid action');
-      };
+        setSelectedIds(restored.length ? [restored[restored.length - 1].id] : []);
+        publishHistory();
+      }, [publishHistory]);
+
+      const undo = () => scrubHistory(cursorRef.current - 1);
+      const redo = () => scrubHistory(cursorRef.current + 1);
+
+      useEffect(() => {
+        if (restoreRef.current) {
+          restoreRef.current = false;
+          return;
+        }
+        const gesture = gestureRef.current;
+        if (!gesture) return;
+        const json = snapshotParts(parts);
+        historyRef.current = historyRef.current.map((step) => (step.id === gesture.id ? { ...step, parts: json } : step));
+        if (!keepRef.current) {
+          const steps = historyRef.current;
+          const index = steps.findIndex((step) => step.id === gesture.id);
+          const prev = index > 0 ? steps[index - 1] : null;
+          if (index >= 0 && prev && steps[index].parts === prev.parts) {
+            historyRef.current = steps.filter((step) => step.id !== gesture.id);
+            cursorRef.current = historyRef.current.length - 1;
+          }
+          gestureRef.current = null;
+        }
+        publishHistory();
+      }, [parts, publishHistory]);
+
+      useEffect(() => {
+        try { localStorage.setItem('snappart.historyLimit', String(historyLimit)); } catch (err) { /* storage full */ }
+        if (historyRef.current.length > historyLimit) {
+          historyRef.current = historyRef.current.slice(historyRef.current.length - historyLimit);
+          cursorRef.current = Math.min(cursorRef.current, historyRef.current.length - 1);
+          publishHistory();
+        }
+      }, [historyLimit, publishHistory]);
 
       const clearPlate = () => {
         if (!stateRef.current.parts.length) return;
-        pushUndo();
+        pushUndo('Clear plate', '○');
         setParts([]);
         setSelectedIds([]);
         showToast('Cleared the build plate');
@@ -662,14 +865,14 @@
           deg = Math.round(deg / rp.snapStep) * rp.snapStep;
         }
         deg = +(((deg + 180) % 360 + 360) % 360 - 180).toFixed(1);
-        if (recordHistory) pushUndo();
+        if (recordHistory) pushUndo('Rotate', '↻');
         setParts(prev => prev.map(p => (p.id === partId ? { ...p, [axisKey]: deg } : p)));
       };
 
       const snapRotationToNearestFace = (partId) => {
         const p = stateRef.current.parts.find(item => item.id === partId);
         if (!p) return;
-        pushUndo();
+        pushUndo('Lay flat', '▭');
         const snap90 = (val) => {
           const snapped = Math.round((val || 0) / 90) * 90;
           return ((snapped + 180) % 360 + 360) % 360 - 180;
@@ -1551,7 +1754,8 @@
               activeHandle = gHits[0].object.userData;
               mode = 'slideHandle';
               if (activeHandle.handleType === 'stretchArrow' || activeHandle.handleType === 'rotateRing') {
-                pushUndo();
+                const rotating = activeHandle.handleType === 'rotateRing';
+                pushUndo(rotating ? 'Rotate' : 'Stretch', rotating ? '↻' : '↔', true);
               }
               return;
             }
@@ -1637,7 +1841,7 @@
               const hitPt = new THREE.Vector3();
               if (!raycaster.ray.intersectPlane(planeAtY, hitPt)) return;
               dragOffset.set(moving.x - hitPt.x, 0, moving.z - hitPt.z);
-              pushUndo();
+              pushUndo('Move', '↔', true);
               mode = 'dragPart';
               return;
             }
@@ -1894,6 +2098,9 @@
           mode = null;
           activePartId = null;
           activeHandle = null;
+          setTimeout(() => {
+            if (actionsRef.current.closeHistory) actionsRef.current.closeHistory();
+          }, 0);
           setSnapHud(null);
           if (snapGroupRef.current) {
             while (snapGroupRef.current.children.length) {
@@ -1944,8 +2151,8 @@
       // =========================================================================
 
       const addShapeToBed = (shape, dims = addParams, customPos = null) => {
-        pushUndo();
         const names = { box: 'Solid Block', cylinder: 'Cylinder', tube: 'Hollow Sleeve', bracket: 'L-Bracket' };
+        pushUndo('Add ' + (names[shape] || 'part'), '+');
         const colors = [0x38bdf8, 0x818cf8, 0x34d399, 0xf472b6, 0xfbbf24];
         const newPart = {
           id: nextId(),
@@ -1979,7 +2186,7 @@
         }
         const anchor = parts.find(p => p.id !== primaryPart.id);
         if (!anchor) return;
-        pushUndo();
+        pushUndo('Stack', '↕');
         if (direction === 'top') {
           setParts(prev => prev.map(p => p.id === primaryPart.id ? {
             ...p, x: anchor.x, z: anchor.z, y: (anchor.y || 0) + anchor.h
@@ -2019,7 +2226,7 @@
           showToast(window.SnapPartMeshError || 'Could not fuse those parts into one solid.');
           return;
         }
-        pushUndo();
+        pushUndo('Combine', '⧉');
         const merged = { ...spec, id: nextId() };
         setParts(prev => [...prev.filter(p => !selectedIds.includes(p.id)), merged]);
         setSelectedIds([merged.id]);
@@ -2031,7 +2238,7 @@
         if (!primaryPart) return;
         const delta = stretchParams.planeStretchDelta;
         if (delta <= 0) return;
-        pushUndo();
+        pushUndo('Stretch', '↔');
         const axis = stretchParams.planeAxis;
         const planePos = stretchParams.planePos;
 
@@ -2090,7 +2297,7 @@
           showToast('Could not split that solid. Move the slicer and try again.');
           return;
         }
-        pushUndo();
+        pushUndo('Cut', '✂');
         const made = specs.map(spec => ({ ...spec, id: nextId() }));
         setParts(prev => [...prev.filter(p => p.id !== primaryPart.id), ...made]);
         setSelectedIds(made.map(p => p.id));
@@ -2099,7 +2306,7 @@
 
       const applyHoleFeature = () => {
         if (!primaryPart) return;
-        pushUndo();
+        pushUndo('Hole', '◎');
         setParts(prev => prev.map(p => p.id === primaryPart.id ? {
           ...p,
           features: [...p.features, { ...holeParams }]
@@ -2109,7 +2316,7 @@
 
       const applyIndentFeature = () => {
         if (!primaryPart) return;
-        pushUndo();
+        pushUndo('Indent', '⌴');
         const clampedInd = {
           ...indentParams,
           w: Math.min(primaryPart.w - 3, Math.max(4, indentParams.w)),
@@ -2125,14 +2332,14 @@
 
       const clearAllIndents = () => {
         if (!primaryPart) return;
-        pushUndo();
+        pushUndo('Clear indents', '○');
         setParts(prev => prev.map(p => p.id === primaryPart.id ? { ...p, indents: [] } : p));
         showToast('Cleared pocket indents on selected part');
       };
 
       const applyBevelFeature = () => {
         if (!primaryPart) return;
-        pushUndo();
+        pushUndo('Round edges', '╭');
         setParts(prev => prev.map(p => p.id === primaryPart.id ? {
           ...p,
           bevel: { ...bevelParams }
@@ -2142,7 +2349,7 @@
 
       const applyHollowFeature = () => {
         if (!primaryPart) return;
-        pushUndo();
+        pushUndo('Hollow', '回');
         const wallVal = safeMode ? +(Math.round(hollowParams.wall / 0.4) * 0.4).toFixed(1) : hollowParams.wall;
         setParts(prev => prev.map(p => p.id === primaryPart.id ? {
           ...p,
@@ -2154,7 +2361,7 @@
       const deleteSelected = () => {
         const ids = stateRef.current.selectedIds || [];
         if (!ids.length) return;
-        pushUndo();
+        pushUndo('Delete', '⌫');
         setParts(prev => prev.filter(p => !ids.includes(p.id)));
         setSelectedIds([]);
         showToast(ids.length > 1 ? `Deleted ${ids.length} parts` : 'Deleted selected part');
@@ -2162,7 +2369,7 @@
 
       const duplicateOrMirror = (axis) => {
         if (!primaryPart) return;
-        pushUndo();
+        pushUndo(axis ? 'Mirror' : 'Duplicate', '⧉');
         const copy = {
           ...primaryPart,
           id: nextId(),
@@ -2218,7 +2425,7 @@
           showToast(parsed && parsed.error ? parsed.error : 'Could not read that file.');
           return parsed;
         }
-        pushUndo();
+        pushUndo('Import', '↓');
         const made = parsed.parts.map((spec) => ({ ...spec, id: nextId() }));
         setParts(prev => [...prev, ...made]);
         setSelectedIds(made.map(p => p.id));
@@ -2680,7 +2887,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         const result = applyAiMutationToSelected(target, parsedOps);
 
         if (result && result.changes.length > 0) {
-          pushUndo();
+          pushUndo('Edit', '✦');
           setParts(prev => prev.map(p => p.id === target.id ? result.updated : p));
           const summaryText = llmReply || `Updated "${target.name}": ${result.changes.join(', ')}.`;
           setAiLogs(prev => [...prev, { role: 'assistant', text: summaryText }]);
@@ -2714,22 +2921,232 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         { id: 'mirror', label: 'Mirror / Copy', icon: '⇄' }
       ];
 
+      const selectedParts = () => {
+        const live = stateRef.current;
+        return live.parts.filter((part) => live.selectedIds.includes(part.id));
+      };
+
+      const clonePart = (part, dx, dz) => {
+        const copy = JSON.parse(snapshotParts([part]))[0];
+        copy.id = nextId();
+        copy.name = part.name + ' (Copy)';
+        copy.x = +((part.x || 0) + dx).toFixed(2);
+        copy.z = +((part.z || 0) + dz).toFixed(2);
+        return copy;
+      };
+
+      const duplicateSelected = () => {
+        const chosen = selectedParts();
+        if (!chosen.length) {
+          showToast('Select a part to duplicate.');
+          return;
+        }
+        pushUndo('Duplicate', '⧉');
+        const copies = chosen.map((part, index) => clonePart(part, 18, 18 + index));
+        setParts((prev) => prev.concat(copies));
+        setSelectedIds(copies.map((part) => part.id));
+        showToast(copies.length > 1 ? 'Duplicated ' + copies.length + ' parts' : 'Duplicated ' + copies[0].name);
+      };
+
+      const copySelected = () => {
+        const chosen = selectedParts();
+        if (!chosen.length) {
+          showToast('Select a part to copy.');
+          return;
+        }
+        clipboardRef.current = JSON.parse(snapshotParts(chosen));
+        showToast('Copied ' + chosen.length + (chosen.length === 1 ? ' part' : ' parts'));
+      };
+
+      const pasteClipboard = () => {
+        const chosen = clipboardRef.current || [];
+        if (!chosen.length) {
+          showToast('Copy a part first.');
+          return;
+        }
+        pushUndo('Paste', '⎘');
+        const copies = chosen.map((part, index) => clonePart(part, 18, 18 + index));
+        setParts((prev) => prev.concat(copies));
+        setSelectedIds(copies.map((part) => part.id));
+        showToast('Pasted ' + copies.length + (copies.length === 1 ? ' part' : ' parts'));
+      };
+
+      const nudgeSelected = (dx, dz) => {
+        const ids = stateRef.current.selectedIds || [];
+        if (!ids.length) return;
+        pushUndo('Nudge', '→', true);
+        setParts((prev) => prev.map((part) => (ids.includes(part.id) ? {
+          ...part,
+          x: +((part.x || 0) + dx).toFixed(2),
+          z: +((part.z || 0) + dz).toFixed(2)
+        } : part)));
+      };
+
+      const frameSelection = () => {
+        const live = stateRef.current;
+        const list = live.selectedIds.length ? live.parts.filter((part) => live.selectedIds.includes(part.id)) : live.parts;
+        if (!list.length) {
+          setCameraPreset('iso');
+          return;
+        }
+        let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        list.forEach((part) => {
+          const box = window.SnapPartMesh && window.SnapPartMesh.worldBounds ? window.SnapPartMesh.worldBounds(part) : null;
+          if (box) {
+            minX = Math.min(minX, box.min[0]); maxX = Math.max(maxX, box.max[0]);
+            minY = Math.min(minY, box.min[1]); maxY = Math.max(maxY, box.max[1]);
+            minZ = Math.min(minZ, box.min[2]); maxZ = Math.max(maxZ, box.max[2]);
+            return;
+          }
+          minX = Math.min(minX, part.x - part.w / 2); maxX = Math.max(maxX, part.x + part.w / 2);
+          minY = Math.min(minY, part.y || 0); maxY = Math.max(maxY, (part.y || 0) + part.h);
+          minZ = Math.min(minZ, part.z - part.d / 2); maxZ = Math.max(maxZ, part.z + part.d / 2);
+        });
+        const c = camStateRef.current;
+        c.target.set((minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2);
+        c.radius = Math.max(80, Math.max(maxX - minX, maxY - minY, maxZ - minZ) * 2.4);
+        updateCamera();
+      };
+
+      const layFlatSelected = () => {
+        const ids = stateRef.current.selectedIds || [];
+        if (!ids.length) return;
+        const snap90 = (val) => {
+          const snapped = Math.round((val || 0) / 90) * 90;
+          return ((snapped + 180) % 360 + 360) % 360 - 180;
+        };
+        pushUndo('Lay flat', '▭');
+        setParts((prev) => prev.map((part) => {
+          if (!ids.includes(part.id)) return part;
+          const rx = snap90(part.rx);
+          const ry = snap90(part.ry);
+          const rz = snap90(part.rz);
+          const ext = getRotatedHalfExtents(part, rx, ry, rz);
+          const restY = Math.max(0, +(ext.hy - part.h / 2).toFixed(2));
+          return { ...part, rx, ry, rz, y: restY };
+        }));
+        showToast('Laid the selection flat on the bed');
+      };
+
+      const saveProject = async () => {
+        const live = stateRef.current;
+        const payload = JSON.stringify({
+          format: 'snappart-project',
+          version: 1,
+          bedKey: live.bedKey,
+          unit: live.unit,
+          parts: JSON.parse(snapshotParts(live.parts))
+        });
+        try {
+          await saveBytes('SnapPart3D_Project.json', new TextEncoder().encode(payload), 'application/json', [{ name: 'SnapPart project', extensions: ['json'] }]);
+        } catch (err) {
+          showToast(err && err.message ? String(err.message) : 'Could not save the project.');
+        }
+      };
+
+      const persistShortcuts = (next) => {
+        setShortcutMap(next);
+        try { localStorage.setItem('snappart.shortcuts', JSON.stringify(next)); } catch (err) { /* storage full */ }
+      };
+
+      const assignShortcut = (actionId, combo) => {
+        const owner = SHORTCUT_ACTIONS.find((action) => action.id !== actionId && (shortcutMapRef.current[action.id] || []).indexOf(combo) >= 0);
+        if (owner) {
+          setShortcutConflict({ actionId, combo, ownerId: owner.id, ownerLabel: owner.label });
+          return;
+        }
+        persistShortcuts({ ...shortcutMapRef.current, [actionId]: [combo] });
+        setCaptureId(null);
+        setShortcutConflict(null);
+        showToast('Bound ' + combo);
+      };
+
+      const replaceShortcut = () => {
+        if (!shortcutConflict) return;
+        const next = { ...shortcutMapRef.current };
+        SHORTCUT_ACTIONS.forEach((action) => {
+          next[action.id] = (next[action.id] || []).filter((item) => item !== shortcutConflict.combo);
+        });
+        next[shortcutConflict.actionId] = [shortcutConflict.combo];
+        persistShortcuts(next);
+        setCaptureId(null);
+        setShortcutConflict(null);
+        showToast('Bound ' + shortcutConflict.combo);
+      };
+
+      const applyContext = () => {
+        const s = stateRef.current;
+        if (s.showExportModal || s.aiSettingsOpen || s.shortcutsOpen || s.cheatOpen) return;
+        const tool = s.activeTool;
+        if (tool === 'hole') applyHoleFeature();
+        else if (tool === 'indent') applyIndentFeature();
+        else if (tool === 'bevel') applyBevelFeature();
+        else if (tool === 'hollow') applyHollowFeature();
+        else if (tool === 'cut') executeCutSplit();
+        else if (tool === 'stretch' && s.stretchParams.mode === 'plane') applyStretchPlane();
+        else if (tool === 'rotate' && s.selectedIds.length) snapRotationToNearestFace(s.selectedIds[s.selectedIds.length - 1]);
+        else if (tool === 'mirror') duplicateOrMirror(null);
+        else if (tool === 'add') addShapeToBed(s.addParams.shape, s.addParams);
+      };
+
+      const runShortcut = (actionId, event) => {
+        const live = stateRef.current;
+        if (live.shortcutsOpen && actionId !== 'cancel') return;
+        if (actionId === 'undo') undo();
+        else if (actionId === 'redo') redo();
+        else if (actionId === 'copy') copySelected();
+        else if (actionId === 'paste') pasteClipboard();
+        else if (actionId === 'duplicate') duplicateSelected();
+        else if (actionId === 'selectAll') setSelectedIds(live.parts.map((part) => part.id));
+        else if (actionId === 'cancel') {
+          if (captureRef.current) { setCaptureId(null); setShortcutConflict(null); return; }
+          if (live.cheatOpen) { setCheatOpen(false); return; }
+          if (live.shortcutsOpen) { setShortcutsOpen(false); setCaptureId(null); setShortcutConflict(null); return; }
+          if (live.showExportModal) { setShowExportModal(false); return; }
+          if (live.aiSettingsOpen) { setAiSettingsOpen(false); return; }
+          if (live.activeTool && live.activeTool !== 'select') { setActiveTool('select'); showToast('Canceled the tool'); return; }
+          setSelectedIds([]);
+        } else if (actionId === 'delete') deleteSelected();
+        else if (actionId === 'apply') {
+          if (event && event.target && event.target.closest && event.target.closest('button')) return;
+          applyContext();
+        } else if (actionId === 'move') { setActiveTool('select'); showToast('Move: drag a part on the bed'); }
+        else if (actionId === 'rotate') setActiveTool('rotate');
+        else if (actionId === 'scale') setActiveTool('stretch');
+        else if (actionId === 'frame') frameSelection();
+        else if (actionId === 'viewTop') setCameraPreset('top');
+        else if (actionId === 'viewFront') setCameraPreset('front');
+        else if (actionId === 'viewRight') setCameraPreset('side');
+        else if (actionId === 'viewIso') setCameraPreset('iso');
+        else if (actionId === 'combine') mergeSelectedParts();
+        else if (actionId === 'hole') setActiveTool('hole');
+        else if (actionId === 'cut') setActiveTool('cut');
+        else if (actionId === 'indent') setActiveTool('indent');
+        else if (actionId === 'bevel') setActiveTool('bevel');
+        else if (actionId === 'hollow') setActiveTool('hollow');
+        else if (actionId === 'mirror') setActiveTool('mirror');
+        else if (actionId === 'save') saveProject();
+        else if (actionId === 'export') setShowExportModal(true);
+        else if (actionId === 'nudgeLeft') nudgeSelected(-1, 0);
+        else if (actionId === 'nudgeRight') nudgeSelected(1, 0);
+        else if (actionId === 'nudgeForward') nudgeSelected(0, -1);
+        else if (actionId === 'nudgeBack') nudgeSelected(0, 1);
+        else if (actionId === 'nudgeLeftBig') nudgeSelected(-10, 0);
+        else if (actionId === 'nudgeRightBig') nudgeSelected(10, 0);
+        else if (actionId === 'nudgeForwardBig') nudgeSelected(0, -10);
+        else if (actionId === 'nudgeBackBig') nudgeSelected(0, 10);
+        else if (actionId === 'layFlat') layFlatSelected();
+        else if (actionId === 'import') requestImport();
+        else if (actionId === 'cheat') setCheatOpen((open) => !open);
+      };
+
       actionsRef.current = {
         deleteSelected,
-        applyContext() {
-          const s = stateRef.current;
-          if (s.showExportModal || s.aiSettingsOpen) return;
-          const tool = s.activeTool;
-          if (tool === 'hole') applyHoleFeature();
-          else if (tool === 'indent') applyIndentFeature();
-          else if (tool === 'bevel') applyBevelFeature();
-          else if (tool === 'hollow') applyHollowFeature();
-          else if (tool === 'cut') executeCutSplit();
-          else if (tool === 'stretch' && s.stretchParams.mode === 'plane') applyStretchPlane();
-          else if (tool === 'rotate' && s.selectedIds.length) snapRotationToNearestFace(s.selectedIds[s.selectedIds.length - 1]);
-          else if (tool === 'mirror') duplicateOrMirror(null);
-          else if (tool === 'add') addShapeToBed(s.addParams.shape, s.addParams);
-        },
+        applyContext,
+        closeHistory,
+        runShortcut,
+        assignShortcut,
+        cancelCapture() { setCaptureId(null); setShortcutConflict(null); }
       };
       window.SnapPartApp = {
         getParts: () => stateRef.current.parts,
@@ -2795,6 +3212,13 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             y: Math.round((-projected.y * 0.5 + 0.5) * rect.height),
           };
         },
+        history: () => historyRef.current.map((step) => {
+          const stored = JSON.parse(step.parts);
+          return { label: step.label, icon: step.icon, count: stored.length, stamp: sceneStamp(stored) };
+        }),
+        historyIndex: () => cursorRef.current,
+        bindings: () => shortcutMapRef.current,
+        sceneStamp: () => sceneStamp(stateRef.current.parts),
         ready: () => !!(window.SnapPartMesh && window.SnapPartMesh.isReady()),
       };
 
@@ -2832,11 +3256,14 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               </div>
 
               <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5">
-                <button data-testid="undo" onClick={undo} disabled={!undoStack.length} className="px-2 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35">
+                <button data-testid="undo" onClick={undo} disabled={cursorRef.current <= 0} className="px-2 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35">
                   Undo
                 </button>
-                <button data-testid="redo" onClick={redo} disabled={!redoStack.length} className="px-2 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35">
+                <button data-testid="redo" onClick={redo} disabled={cursorRef.current >= historyRef.current.length - 1} className="px-2 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 disabled:opacity-35">
                   Redo
+                </button>
+                <button data-testid="open-shortcuts" onClick={() => { setShortcutsOpen(true); setCaptureId(null); setShortcutConflict(null); }} className="px-2 py-1.5 rounded-md text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800">
+                  Shortcuts
                 </button>
               </div>
 
@@ -3081,7 +3508,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     </button>
                     <button onClick={() => { duplicateOrMirror(null); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Duplicate Copy</button>
                     <button onClick={() => {
-                      pushUndo();
+                      pushUndo('Delete', '⌫');
                       setParts(prev => prev.filter(p => p.id !== contextMenu.partId));
                       setSelectedIds([]);
                       setContextMenu(null);
@@ -3423,7 +3850,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       </button>
                       <button
                         onClick={() => {
-                          pushUndo();
+                          pushUndo('Reset rotation', '↻');
                           setParts(prev => prev.map(p => p.id === primaryPart.id ? { ...p, rx: 0, ry: 0, rz: 0 } : p));
                           showToast('Reset rotation to 0°, 0°, 0°');
                         }}
@@ -4051,7 +4478,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
 
             {/* TOAST NOTIFICATION */}
             {toastMsg && (
-              <div className="fixed bottom-16 right-6 z-50 pointer-events-none">
+              <div className="fixed bottom-24 right-6 z-50 pointer-events-none">
                 <div className="bg-slate-900 border border-sky-500/50 text-slate-100 px-4 py-2 rounded-xl shadow-2xl flex items-center gap-2 text-xs font-medium">
                   <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
                   <span>{toastMsg}</span>
@@ -4059,6 +4486,107 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               </div>
             )}
           </main>
+          <footer data-testid="timeline" data-stamp={historyTick} className="h-16 shrink-0 border-t border-slate-800 bg-slate-950 flex items-center gap-2 px-3 z-30">
+            <div className="shrink-0 w-28">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500">History</div>
+              <div data-testid="timeline-label" className="text-xs text-slate-200 truncate">{historyRef.current[cursorRef.current] ? historyRef.current[cursorRef.current].label : ''}</div>
+            </div>
+            <input
+              data-testid="timeline-scrub"
+              type="range"
+              min={0}
+              max={Math.max(0, historyRef.current.length - 1)}
+              value={cursorRef.current}
+              onChange={(e) => scrubHistory(Number(e.target.value))}
+              className="w-24 shrink-0 accent-sky-400"
+            />
+            <div className="flex-1 flex items-stretch gap-1 overflow-x-auto py-1">
+              {historyRef.current.map((step, index) => (
+                <button
+                  key={step.id}
+                  data-testid={'timeline-step-' + index}
+                  onClick={() => scrubHistory(index)}
+                  className={`shrink-0 px-2 py-1 rounded-lg border text-left min-w-[4.5rem] ${index === cursorRef.current ? 'border-sky-400 bg-sky-500/20 text-sky-100' : index > cursorRef.current ? 'border-slate-800 text-slate-600' : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-600'}`}
+                >
+                  <div className="text-sm leading-none">{step.icon}</div>
+                  <div className="text-[10px] truncate max-w-[7rem]">{step.label}</div>
+                </button>
+              ))}
+            </div>
+            <label className="shrink-0 text-[10px] text-slate-400 flex items-center gap-1">
+              Limit
+              <input
+                data-testid="history-limit"
+                type="number"
+                min={10}
+                max={300}
+                value={historyLimit}
+                onChange={(e) => setHistoryLimit(Math.max(10, Math.min(300, Number(e.target.value) || 80)))}
+                className="w-14 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-xs text-slate-200"
+              />
+            </label>
+          </footer>
+          {cheatOpen && (
+            <div data-testid="cheat-sheet" className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-6" onClick={() => setCheatOpen(false)}>
+              <div className="bg-slate-900 border border-slate-700 rounded-2xl p-5 max-w-xl w-full max-h-[80vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-lg font-semibold text-white">Keyboard shortcuts</h2>
+                  <button onClick={() => setCheatOpen(false)} className="text-slate-400 hover:text-white">Esc</button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                  {SHORTCUT_ACTIONS.map((action) => (
+                    <div key={action.id} className="flex items-center justify-between gap-2 py-1 border-b border-slate-800">
+                      <span className="text-slate-300">{action.label}</span>
+                      <span className="font-mono text-sky-300">{(shortcutMap[action.id] || []).join(' / ') || 'none'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+          {shortcutsOpen && (
+            <div data-testid="shortcut-settings" className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-6">
+              <div className="bg-slate-900 border border-slate-700 rounded-2xl p-5 max-w-2xl w-full max-h-[80vh] overflow-y-auto">
+                <div className="flex items-center justify-between mb-1">
+                  <h2 className="text-lg font-semibold text-white">Settings</h2>
+                  <button onClick={() => { setShortcutsOpen(false); setCaptureId(null); setShortcutConflict(null); }} className="text-slate-400 hover:text-white">✕</button>
+                </div>
+                <p className="text-xs text-slate-400 mb-3">Keyboard shortcuts. Click an action, then press the new key combination. Shortcuts stay on this computer and do not run while typing in a field.</p>
+                {shortcutConflict && (
+                  <div data-testid="shortcut-conflict" className="mb-3 rounded-xl border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-100 flex items-center justify-between gap-2">
+                    <span>{shortcutConflict.combo} is already used by {shortcutConflict.ownerLabel}.</span>
+                    <span className="flex gap-2">
+                      <button data-testid="shortcut-replace" onClick={replaceShortcut} className="px-2 py-1 rounded bg-amber-400 text-slate-950 font-semibold">Replace</button>
+                      <button onClick={() => setShortcutConflict(null)} className="px-2 py-1 rounded border border-slate-600">Cancel</button>
+                    </span>
+                  </div>
+                )}
+                <div className="space-y-1">
+                  {SHORTCUT_ACTIONS.map((action) => (
+                    <button
+                      key={action.id}
+                      data-testid={'bind-' + action.id}
+                      onClick={() => { setCaptureId(action.id); setShortcutConflict(null); }}
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-left text-xs ${captureId === action.id ? 'border-sky-400 bg-sky-500/15' : 'border-slate-800 hover:border-slate-600'}`}
+                    >
+                      <span className="text-slate-200">{action.label}</span>
+                      <span className="font-mono text-sky-300">{captureId === action.id ? 'Press a key…' : ((shortcutMap[action.id] || []).join(' / ') || 'Unbound')}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-4 flex items-center justify-between">
+                  <button
+                    data-testid="shortcut-reset"
+                    onClick={() => { persistShortcuts(defaultShortcutMap()); setCaptureId(null); setShortcutConflict(null); showToast('Restored the default shortcuts'); }}
+                    className="px-3 py-2 rounded-lg border border-slate-600 text-xs text-slate-200"
+                  >
+                    Reset to defaults
+                  </button>
+                  <span data-testid="shortcut-capture" className="text-xs text-slate-400">{captureId ? 'Listening for ' + (SHORTCUT_ACTIONS.find((action) => action.id === captureId) || {}).label : ''}</span>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       );
     }
