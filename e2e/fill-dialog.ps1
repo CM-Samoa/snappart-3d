@@ -21,6 +21,17 @@ public class SnapDialogWin {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, string lParam);
+  [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hWnd);
+  public static void SetText(IntPtr hWnd, string text) { SendMessage(hWnd, 0x000C, IntPtr.Zero, text); }
+  public static IntPtr FindId(IntPtr parent, int id) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(parent, (hWnd, lParam) => {
+      if (GetDlgCtrlID(hWnd) == id) { found = hWnd; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   public static void ClickHwnd(IntPtr hWnd) { PostMessage(hWnd, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
   public static List<string> MatchClasses = new List<string>();
   public static IntPtr FindButton(IntPtr parent, string title) {
@@ -115,14 +126,12 @@ foreach ($edit in $edits) {
 if (-not $target -and $edits.Count -gt 0) { $target = $edits.Item($edits.Count - 1) }
 if (-not $target) { throw "The file name box was not found in '$([SnapDialogWin]::TextOf($dialogHandle))'." }
 
-$value = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-$value.SetValue($FilePath)
+$editHwnd = [IntPtr]$target.Current.NativeWindowHandle
+if ($editHwnd -eq [IntPtr]::Zero) { throw 'The file name box has no window.' }
+[SnapDialogWin]::SetText($editHwnd, $FilePath)
 Start-Sleep -Milliseconds 200
-$written = $value.Current.Value
-$target.SetFocus()
-[SnapDialogWin]::SetForegroundWindow($dialogHandle) | Out-Null
-Start-Sleep -Milliseconds 200
-Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-Write-Output "dialog-$Kind $FilePath box=$written keyed=enter"
+$ok = [SnapDialogWin]::FindId($dialogHandle, 1)
+if ($ok -eq [IntPtr]::Zero) { throw "The $buttonName control id was not found after setting '$FilePath'." }
+[SnapDialogWin]::ClickHwnd($ok)
+Write-Output "dialog-$Kind $FilePath id=1"
 exit 0
