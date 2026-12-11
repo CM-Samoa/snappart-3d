@@ -19,6 +19,8 @@ public class SnapDialogWin {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  public static void ClickHwnd(IntPtr hWnd) { PostMessage(hWnd, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
   public static IntPtr RootOf(IntPtr hWnd) {
     var root = GetAncestor(hWnd, 2);
     return root == IntPtr.Zero ? hWnd : root;
@@ -124,6 +126,22 @@ if (-not $ok) {
   }
 }
 if (-not $ok) { throw "The $buttonName button was not found. File name box reads '$written'." }
-$invoke = $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-$invoke.Invoke()
+$clicked = $false
+try {
+  $invoke = $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+  $invoke.Invoke()
+  $clicked = $true
+} catch { $clicked = $false }
+if (-not $clicked) {
+  try {
+    $access = $ok.GetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern)
+    $access.DoDefaultAction()
+    $clicked = $true
+  } catch { $clicked = $false }
+}
+if (-not $clicked) {
+  $hwnd = [IntPtr]$ok.Current.NativeWindowHandle
+  if ($hwnd -eq [IntPtr]::Zero) { throw "Could not press $buttonName. File name box reads '$written'." }
+  [SnapDialogWin]::ClickHwnd($hwnd)
+}
 Write-Output "dialog-$Kind $FilePath box=$written"
