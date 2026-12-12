@@ -1,7 +1,7 @@
 {
   "name": "snappart-3d",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "SnapPart 3D — beginner-friendly snap-together 3D modeling for 3D printing",
   "type": "module",
   "scripts": {
@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "bundle-vendor": "node scripts/bundle-vendor.mjs",
-    "test": "node tests/mesh-check.mjs && node tests/export-check.mjs && playwright test && npm run build && node tests/production-csp.mjs",
+    "test": "node tests/mesh-check.mjs && node tests/ai-check.mjs && node tests/export-check.mjs && playwright test && npm run build && node tests/production-csp.mjs",
     "check": "cargo check --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {

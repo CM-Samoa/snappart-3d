@@ -67,6 +67,22 @@
     ];
   }
 
+  // Which way a rotate-ring drag should turn the part. The mouse sweep is measured
+  // on screen (y pointing down), so a counter-clockwise drag has a negative sweep.
+  // A positive angle turns the part counter-clockwise when its axis points at the
+  // camera and clockwise when it points away, so the sign depends on the camera.
+  function rotationAxisOf(part, axisKey) {
+    if (axisKey === 'rx') return [1, 0, 0];
+    if (axisKey === 'ry') return rotateXYZ(0, 1, 0, part.rx || 0, 0, 0);
+    return rotateXYZ(0, 0, 1, part.rx || 0, part.ry || 0, 0);
+  }
+
+  function dragRotationDelta(part, axisKey, sweepDeg, toCamera) {
+    const axis = rotationAxisOf(part, axisKey);
+    const facing = axis[0] * toCamera[0] + axis[1] * toCamera[1] + axis[2] * toCamera[2];
+    return -sweepDeg * (facing >= 0 ? 1 : -1);
+  }
+
   function rotateXYZInverse(x, y, z, rxDeg, ryDeg, rzDeg) {
     const rx = (rxDeg || 0) * Math.PI / 180;
     const ry = (ryDeg || 0) * Math.PI / 180;
@@ -105,40 +121,98 @@
     return [turned[0], turned[1] + part.h / 2, turned[2]];
   }
 
-  function checksum(arr) {
-    let hash = 2166136261;
-    const step = Math.max(1, Math.floor((arr ? arr.length : 0) / 80));
-    const data = arr || [];
-    for (let i = 0; i < data.length; i += step) {
-      hash ^= Math.round((data[i] || 0) * 1000);
-      hash = Math.imul(hash, 16777619);
+  // Hash every number in a mesh. The cache key used to sample about 80 values,
+  // so two different meshes (or a mirrored copy) with the same size and counts
+  // could share one cache entry and show, merge or export the wrong geometry.
+  // Two 32-bit hashes of the full contents make an accidental match negligible.
+  const hashBuffer = new ArrayBuffer(4);
+  const hashFloat = new Float32Array(hashBuffer);
+  const hashBits = new Uint32Array(hashBuffer);
+  const meshHashes = new WeakMap();
+
+  function hashArray(arr, asFloat) {
+    let h1 = 2166136261;
+    let h2 = 0x9747b28c;
+    const count = arr ? arr.length : 0;
+    for (let i = 0; i < count; i++) {
+      let bits;
+      if (asFloat) {
+        hashFloat[0] = arr[i];
+        bits = hashBits[0];
+      } else {
+        bits = arr[i] >>> 0;
+      }
+      h1 = Math.imul(h1 ^ bits, 16777619);
+      h2 = Math.imul(h2 ^ bits, 0x5bd1e995);
+      h2 ^= h2 >>> 15;
     }
-    return hash >>> 0;
+    return (h1 >>> 0).toString(36) + '.' + (h2 >>> 0).toString(36);
+  }
+
+  // Hashing a large mesh takes a few milliseconds, so remember the result for
+  // each mesh object. It is recomputed when the position or index array is
+  // replaced or changes length.
+  function meshSignature(mesh) {
+    if (!mesh) return '';
+    const positions = mesh.positions || [];
+    const indices = mesh.indices || [];
+    const hit = meshHashes.get(mesh);
+    if (hit && hit.positions === positions && hit.indices === indices
+      && hit.positionCount === positions.length && hit.indexCount === indices.length) {
+      return hit.key;
+    }
+    const key = positions.length + ':' + hashArray(positions, true) + '/' + indices.length + ':' + hashArray(indices, false);
+    meshHashes.set(mesh, {
+      positions,
+      indices,
+      positionCount: positions.length,
+      indexCount: indices.length,
+      key,
+    });
+    return key;
   }
 
   function signature(part) {
-    const mesh = part.mesh;
     return JSON.stringify({
       shape: part.shape,
       w: part.w,
       d: part.d,
       h: part.h,
+      base: part.base || null,
       features: part.features || [],
       indents: part.indents || [],
+      threads: part.threads || [],
       hollow: part.hollow || null,
       bevel: part.bevel || null,
       pins: part.pins || [],
-      len: mesh ? mesh.positions.length : 0,
-      sum: mesh ? checksum(mesh.positions) : 0,
-      idx: mesh ? checksum(mesh.indices || []) : 0,
+      mesh: meshSignature(part.mesh),
     });
   }
 
-  function remember(key, value) {
+  // Least-recently-used cache. Reads move an entry to the newest slot, so a scene
+  // with more parts than slots keeps the ones that are actually being drawn.
+  const CACHE_LIMIT = 128;
+  const cacheCounters = { hits: 0, misses: 0, evictions: 0 };
+
+  function recall(key) {
+    if (!cache.has(key)) {
+      cacheCounters.misses += 1;
+      return undefined;
+    }
+    const value = cache.get(key);
+    cache.delete(key);
     cache.set(key, value);
-    if (cache.size > 24) {
+    cacheCounters.hits += 1;
+    return value;
+  }
+
+  function remember(key, value) {
+    cache.delete(key);
+    cache.set(key, value);
+    while (cache.size > CACHE_LIMIT) {
       const oldest = cache.keys().next().value;
       cache.delete(oldest);
+      cacheCounters.evictions += 1;
     }
     return value;
   }
@@ -207,32 +281,58 @@
     return { positions, indices };
   }
 
+  // Merge vertices that sit within 0.001 of each other. Coordinates are rounded to
+  // integers and hashed into an open-addressing table, so there are no string keys
+  // and no per-vertex allocations. Large imports used to spend seconds here.
   function weldTriangles(positions, indices) {
-    const map = new Map();
-    const remap = new Array(positions.length / 3);
-    const unique = [];
-    for (let i = 0; i < positions.length; i += 3) {
-      const x = positions[i];
-      const y = positions[i + 1];
-      const z = positions[i + 2];
-      const key = Math.round(x * 1000) + ',' + Math.round(y * 1000) + ',' + Math.round(z * 1000);
-      let id = map.get(key);
-      if (id == null) {
-        id = unique.length / 3;
-        map.set(key, id);
-        unique.push(x, y, z);
+    const count = positions.length / 3;
+    let size = 16;
+    while (size < count * 2) size <<= 1;
+    const mask = size - 1;
+    const table = new Int32Array(size).fill(-1);
+    const qx = new Int32Array(count);
+    const qy = new Int32Array(count);
+    const qz = new Int32Array(count);
+    const unique = new Float32Array(positions.length);
+    const remap = new Uint32Array(count);
+    let used = 0;
+    for (let v = 0; v < count; v++) {
+      const x = positions[v * 3];
+      const y = positions[v * 3 + 1];
+      const z = positions[v * 3 + 2];
+      const ix = Math.round(x * 1000) | 0;
+      const iy = Math.round(y * 1000) | 0;
+      const iz = Math.round(z * 1000) | 0;
+      let slot = (Math.imul(ix, 73856093) ^ Math.imul(iy, 19349663) ^ Math.imul(iz, 83492791)) & mask;
+      let id = -1;
+      for (;;) {
+        const found = table[slot];
+        if (found < 0) break;
+        if (qx[found] === ix && qy[found] === iy && qz[found] === iz) { id = found; break; }
+        slot = (slot + 1) & mask;
       }
-      remap[i / 3] = id;
+      if (id < 0) {
+        id = used++;
+        table[slot] = id;
+        qx[id] = ix; qy[id] = iy; qz[id] = iz;
+        unique[id * 3] = x; unique[id * 3 + 1] = y; unique[id * 3 + 2] = z;
+      }
+      remap[v] = id;
     }
-    const tris = [];
+    const tris = new Uint32Array(indices.length);
+    let written = 0;
     for (let i = 0; i < indices.length; i += 3) {
       const a = remap[indices[i]];
       const b = remap[indices[i + 1]];
       const c = remap[indices[i + 2]];
-      if (a !== b && b !== c && a !== c) tris.push(a, b, c);
+      if (a !== b && b !== c && a !== c) {
+        tris[written++] = a;
+        tris[written++] = b;
+        tris[written++] = c;
+      }
     }
-    if (tris.length < 3) return null;
-    return { positions: new Float32Array(unique), indices: new Uint32Array(tris) };
+    if (written < 3) return null;
+    return { positions: unique.slice(0, used * 3), indices: tris.slice(0, written) };
   }
 
   function displayTriangles(part) {
@@ -429,11 +529,71 @@
     return current;
   }
 
+  function indentCutter(ind, iw, idp, depth, er, ox, oz, surfaceY, Manifold, track) {
+      let cutter = null;
+      if (ind.shape === 'circle' || (ind.shape === 'pill' && Math.abs(iw - idp) < 0.8)) {
+        const radius = Math.min(iw, idp) / 2;
+        cutter = cylY(Manifold, track, depth + 1.2, radius, radius, surfaceY - depth / 2 + 0.5, ox, oz, 40);
+      } else if (ind.shape === 'pill') {
+        const alongX = iw >= idp;
+        const radius = (alongX ? idp : iw) / 2;
+        const span = Math.max(0.2, Math.abs(iw - idp));
+        let mid = track.keep(Manifold.cube([alongX ? span : radius * 2, depth + 1.2, alongX ? radius * 2 : span], true));
+        mid = track.keep(mid.translate([ox, surfaceY - depth / 2 + 0.5, oz]));
+        const endA = cylY(Manifold, track, depth + 1.2, radius, radius, surfaceY - depth / 2 + 0.5, ox + (alongX ? -span / 2 : 0), oz + (alongX ? 0 : -span / 2), 32);
+        const endB = cylY(Manifold, track, depth + 1.2, radius, radius, surfaceY - depth / 2 + 0.5, ox + (alongX ? span / 2 : 0), oz + (alongX ? 0 : span / 2), 32);
+        cutter = track.keep(mid.add(endA).add(endB));
+      } else if ((ind.profile === 'chamfer' || ind.profile === 'rounded') && er >= 0.2) {
+        const shrink = ind.profile === 'rounded' ? er * 0.85 : er;
+        const bw = Math.max(0.6, iw - shrink * 2);
+        const bd = Math.max(0.6, idp - shrink * 2);
+        let bottom = track.keep(Manifold.cube([bw, 0.3, bd], true));
+        bottom = track.keep(bottom.translate([ox, surfaceY - depth, oz]));
+        let top = track.keep(Manifold.cube([iw, 0.3, idp], true));
+        top = track.keep(top.translate([ox, surfaceY + 0.15, oz]));
+        if (ind.profile === 'rounded') {
+          let mid = track.keep(Manifold.cube([(bw + iw) / 2, 0.3, (bd + idp) / 2], true));
+          mid = track.keep(mid.translate([ox, surfaceY - depth * 0.45, oz]));
+          cutter = track.keep(Manifold.hull([bottom, mid, top]));
+        } else {
+          cutter = track.keep(Manifold.hull([bottom, top]));
+        }
+      } else {
+        cutter = track.keep(Manifold.cube([iw, depth + 1.2, idp], true));
+        cutter = track.keep(cutter.translate([ox, surfaceY - depth / 2 + 0.5, oz]));
+      }
+      return cutter;
+  }
+
   function applyIndents(solid, part, Manifold, track) {
     const indents = part.indents || [];
     let current = solid;
+    let baseMesh = null;
     for (let n = 0; n < indents.length; n++) {
       const ind = indents[n];
+      if (ind.origin && ind.origin.length === 3 && ind.normal) {
+        // Pocket on any face: built flat on a plane, then laid onto the face it was placed on.
+        if (!baseMesh) baseMesh = extract(solid);
+        if (!baseMesh) continue;
+        const normal = unit3(ind.normal);
+        const hits = lineHits(baseMesh.positions, baseMesh.indices, ind.origin, normal);
+        if (!hits.length) continue;
+        let surface = -Infinity;
+        let back = Infinity;
+        hits.forEach((t) => { if (t > surface) surface = t; if (t < back) back = t; });
+        const thickness = surface - back;
+        const iw = Math.max(1, ind.w || 4);
+        const idp = Math.max(1, ind.d || 4);
+        const depth = Math.min(Math.max(0.4, ind.depth || 1), Math.max(0.4, thickness - 0.4));
+        const er = Math.max(0, Math.min(ind.edgeRadius || 0, iw * 0.45, idp * 0.45, depth * 0.8));
+        const cutter = indentCutter(ind, iw, idp, depth, er, 0, 0, 0, Manifold, track);
+        if (!cutter || cutter.isEmpty()) continue;
+        const entry = [ind.origin[0] + normal[0] * surface, ind.origin[1] + normal[1] * surface, ind.origin[2] + normal[2] * surface];
+        const placed = track.keep(cutter.transform(faceMatrix(entry, normal)));
+        const next = track.keep(current.subtract(placed));
+        if (!next.isEmpty()) current = next;
+        continue;
+      }
       const iw = Math.min(part.w - 1, Math.max(1, ind.w || 4));
       const idp = Math.min(part.d - 1, Math.max(1, ind.d || 4));
       const depth = Math.min(part.h - 0.4, Math.max(0.4, ind.depth || 1));
@@ -442,38 +602,7 @@
       const ox = Math.max(-maxX, Math.min(maxX, ind.offsetX || 0));
       const oz = Math.max(-maxZ, Math.min(maxZ, ind.offsetZ || 0));
       const er = Math.max(0, Math.min(ind.edgeRadius || 0, iw * 0.45, idp * 0.45, depth * 0.8));
-      let cutter = null;
-      if (ind.shape === 'circle' || (ind.shape === 'pill' && Math.abs(iw - idp) < 0.8)) {
-        const radius = Math.min(iw, idp) / 2;
-        cutter = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox, oz, 40);
-      } else if (ind.shape === 'pill') {
-        const alongX = iw >= idp;
-        const radius = (alongX ? idp : iw) / 2;
-        const span = Math.max(0.2, Math.abs(iw - idp));
-        let mid = track.keep(Manifold.cube([alongX ? span : radius * 2, depth + 1.2, alongX ? radius * 2 : span], true));
-        mid = track.keep(mid.translate([ox, part.h - depth / 2 + 0.5, oz]));
-        const endA = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox + (alongX ? -span / 2 : 0), oz + (alongX ? 0 : -span / 2), 32);
-        const endB = cylY(Manifold, track, depth + 1.2, radius, radius, part.h - depth / 2 + 0.5, ox + (alongX ? span / 2 : 0), oz + (alongX ? 0 : span / 2), 32);
-        cutter = track.keep(mid.add(endA).add(endB));
-      } else if ((ind.profile === 'chamfer' || ind.profile === 'rounded') && er >= 0.2) {
-        const shrink = ind.profile === 'rounded' ? er * 0.85 : er;
-        const bw = Math.max(0.6, iw - shrink * 2);
-        const bd = Math.max(0.6, idp - shrink * 2);
-        let bottom = track.keep(Manifold.cube([bw, 0.3, bd], true));
-        bottom = track.keep(bottom.translate([ox, part.h - depth, oz]));
-        let top = track.keep(Manifold.cube([iw, 0.3, idp], true));
-        top = track.keep(top.translate([ox, part.h + 0.15, oz]));
-        if (ind.profile === 'rounded') {
-          let mid = track.keep(Manifold.cube([(bw + iw) / 2, 0.3, (bd + idp) / 2], true));
-          mid = track.keep(mid.translate([ox, part.h - depth * 0.45, oz]));
-          cutter = track.keep(Manifold.hull([bottom, mid, top]));
-        } else {
-          cutter = track.keep(Manifold.hull([bottom, top]));
-        }
-      } else {
-        cutter = track.keep(Manifold.cube([iw, depth + 1.2, idp], true));
-        cutter = track.keep(cutter.translate([ox, part.h - depth / 2 + 0.5, oz]));
-      }
+      const cutter = indentCutter(ind, iw, idp, depth, er, ox, oz, part.h, Manifold, track);
       if (cutter && !cutter.isEmpty()) {
         const next = track.keep(current.subtract(cutter));
         if (!next.isEmpty()) current = next;
@@ -482,11 +611,192 @@
     return current;
   }
 
+  // Maps a flat pocket (y is the way out of the part, x and z lie in the face) onto a face with the given outward normal.
+  function faceMatrix(entry, normal) {
+    const y = unit3(normal);
+    const helper = Math.abs(y[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+    const x = unit3(cross3(y, helper));
+    const z = cross3(x, y);
+    return [x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, entry[0], entry[1], entry[2], 1];
+  }
+
+  // ---- Holes along any axis -------------------------------------------------
+  // Ray against a triangle soup. Returns every hit as a distance along the line,
+  // in both directions, so a line placed anywhere on the part gives its entry and exit.
+  function lineHits(positions, indices, origin, dir) {
+    const hits = [];
+    const ox = origin[0], oy = origin[1], oz = origin[2];
+    const dx = dir[0], dy = dir[1], dz = dir[2];
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
+      const e1x = positions[b] - positions[a], e1y = positions[b + 1] - positions[a + 1], e1z = positions[b + 2] - positions[a + 2];
+      const e2x = positions[c] - positions[a], e2y = positions[c + 1] - positions[a + 1], e2z = positions[c + 2] - positions[a + 2];
+      const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+      const det = e1x * px + e1y * py + e1z * pz;
+      if (Math.abs(det) < 1e-12) continue;
+      const inv = 1 / det;
+      const tx = ox - positions[a], ty = oy - positions[a + 1], tz = oz - positions[a + 2];
+      const u = (tx * px + ty * py + tz * pz) * inv;
+      if (u < -1e-9 || u > 1 + 1e-9) continue;
+      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) * inv;
+      if (v < -1e-9 || u + v > 1 + 1e-9) continue;
+      hits.push((e2x * qx + e2y * qy + e2z * qz) * inv);
+    }
+    return hits;
+  }
+
+  function unit3(v) {
+    const len = Math.hypot(v[0], v[1], v[2]) || 1;
+    return [v[0] / len, v[1] / len, v[2] / len];
+  }
+
+  function cross3(a, b) {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  }
+
+  // Column-major 4x4 that maps the cutter frame (z is the drill direction, z = 0 at the entry) onto the part.
+  function drillMatrix(entry, dir) {
+    const z = unit3(dir);
+    const helper = Math.abs(z[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const x = unit3(cross3(helper, z));
+    const y = cross3(z, x);
+    return [x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, entry[0], entry[1], entry[2], 1];
+  }
+
+  function wasmCircleLoop(points, radiusAt) {
+    const loop = [];
+    for (let k = 0; k < points; k++) {
+      const theta = (k / points) * Math.PI * 2;
+      const r = radiusAt(k / points);
+      loop.push([r * Math.cos(theta), r * Math.sin(theta)]);
+    }
+    return loop;
+  }
+
+  // Void of a real internal thread: the cross-section's radius follows the thread profile
+  // around the circle, and twisting it one turn per pitch turns that into a helix.
+  function threadCutter(Manifold, wasm, track, thread, z0, length) {
+    const F = root.SnapPartFasteners;
+    const pitch = Math.max(0.2, Number(thread.pitch) || 1);
+    const major = Number(thread.major);
+    const minor = Number(thread.minor);
+    const loop = wasmCircleLoop(96, (u) => (F ? F.threadRadius(u, major, minor, pitch) : minor / 2));
+    const section = track.keep(new wasm.CrossSection([loop], 'Positive'));
+    const turns = length / pitch;
+    const divisions = Math.max(2, Math.min(900, Math.ceil(turns * 18)));
+    let body = track.keep(Manifold.extrude(section, length, divisions, 360 * turns));
+    body = track.keep(body.translate([0, 0, z0]));
+    return body;
+  }
+
+  function lineThroughPart(part, solidMesh, origin, dir) {
+    const hits = lineHits(solidMesh.positions, solidMesh.indices, origin, dir);
+    if (!hits.length) return null;
+    let tMin = Infinity, tMax = -Infinity;
+    hits.forEach((t) => { if (t < tMin) tMin = t; if (t > tMax) tMax = t; });
+    return { tMin, tMax, thickness: tMax - tMin };
+  }
+
+  function holeCutter(feat, line, Manifold, wasm, track) {
+    const diam = Math.max(0.6, Number(feat.diameter) || 4);
+    const R = diam / 2;
+    const T = line.thickness;
+    const blind = feat.type === 'blind';
+    const depth = blind ? Math.max(0.5, Math.min(Number(feat.depth) || 5, T - 0.2)) : T;
+    const parts = [];
+    const sides = feat.shape === 'polygon' ? Math.max(3, Math.min(12, Math.round(feat.sides || 6))) : 64;
+    const thread = feat.thread && feat.thread.pitch && feat.shape !== 'polygon' ? feat.thread : null;
+    if (thread) {
+      const threadDepth = Math.max(0.5, Math.min(Number(thread.depth) || depth, depth));
+      parts.push(threadCutter(Manifold, wasm, track, thread, -1, threadDepth + 1));
+      if (depth > threadDepth + 0.01) {
+        const rMin = Number(thread.minor) / 2;
+        let core = track.keep(Manifold.cylinder(depth - threadDepth + 0.01, rMin, rMin, 48, false));
+        core = track.keep(core.translate([0, 0, threadDepth - 0.01]));
+        parts.push(core);
+      }
+      if (!blind) {
+        const rMin = Number(thread.minor) / 2;
+        let tail = track.keep(Manifold.cylinder(1.5, rMin, rMin, 48, false));
+        tail = track.keep(tail.translate([0, 0, depth - 0.01]));
+        parts.push(tail);
+      }
+    } else {
+      let body = track.keep(Manifold.cylinder(depth + (blind ? 1 : 2), R, R, sides, false));
+      body = track.keep(body.translate([0, 0, -1]));
+      if (feat.shape === 'ellipse' && feat.diameterY && feat.diameterY !== diam) {
+        body = track.keep(body.scale([1, Math.max(0.2, feat.diameterY / diam), 1]));
+      }
+      parts.push(body);
+    }
+    const head = feat.head;
+    if (head && head.kind === 'counterbore' && head.dia > diam) {
+      const depthCb = Math.max(0.3, Math.min(Number(head.depth) || 3, T - 0.2));
+      let bore = track.keep(Manifold.cylinder(depthCb + 1, head.dia / 2, head.dia / 2, 64, false));
+      bore = track.keep(bore.translate([0, 0, -1]));
+      parts.push(bore);
+    } else if (head && head.kind === 'countersink' && head.dia > diam) {
+      const half = (Math.max(30, Math.min(140, Number(head.angle) || 90)) / 2) * Math.PI / 180;
+      const rTop = head.dia / 2;
+      const coneDepth = Math.min(T - 0.2, (rTop - R) / Math.tan(half));
+      const rOuter = rTop + Math.tan(half);
+      let cone = track.keep(Manifold.cylinder(coneDepth + 1, rOuter, R, 64, false));
+      cone = track.keep(cone.translate([0, 0, -1]));
+      parts.push(cone);
+    }
+    const nut = feat.nut;
+    if (nut && nut.across > 0 && nut.depth > 0) {
+      const nutDepth = Math.min(nut.depth, T - 0.2);
+      const fromExit = nut.side === 'exit';
+      const z0 = fromExit ? T - nutDepth : -1;
+      let pocket;
+      if (nut.shape === 'square') {
+        pocket = track.keep(Manifold.cube([nut.across, nut.across, nutDepth + 1], true));
+        pocket = track.keep(pocket.translate([0, 0, (nutDepth + 1) / 2]));
+      } else {
+        const rc = nut.across / Math.cos(Math.PI / 6) / 2;
+        pocket = track.keep(Manifold.cylinder(nutDepth + 1, rc, rc, 6, false));
+      }
+      if (nut.rot) pocket = track.keep(pocket.rotate(0, 0, nut.rot));
+      pocket = track.keep(pocket.translate([0, 0, z0]));
+      parts.push(pocket);
+    }
+    return parts.length === 1 ? parts[0] : track.keep(Manifold.union(parts));
+  }
+
+  function applyHoleV2(current, feat, base, Manifold, wasm, track) {
+    const dir = unit3(feat.dir || [0, -1, 0]);
+    const origin = feat.origin;
+    const line = lineThroughPart(null, base, origin, dir);
+    if (!line || line.thickness < 0.3) return current;
+    const cutter = holeCutter(feat, line, Manifold, wasm, track);
+    const entry = [origin[0] + dir[0] * line.tMin, origin[1] + dir[1] * line.tMin, origin[2] + dir[2] * line.tMin];
+    const placed = track.keep(cutter.transform(drillMatrix(entry, dir)));
+    const next = track.keep(current.subtract(placed));
+    return next.isEmpty() ? current : next;
+  }
+
+  // Thickness of the part along a line, for the length helper and the preview.
+  function holeLine(part, origin, dir) {
+    const local = buildLocal(Object.assign({}, part, { features: [], pins: [] }));
+    if (!local) return null;
+    const line = lineThroughPart(part, { positions: local.positions, indices: local.indices }, origin, unit3(dir));
+    return line;
+  }
+
   function applyHoles(solid, part, Manifold, track) {
     const features = part.features || [];
     let current = solid;
+    let baseMesh = null;
     for (let n = 0; n < features.length; n++) {
       const feat = features[n];
+      if (feat.origin && feat.origin.length === 3) {
+        if (!baseMesh) baseMesh = extract(solid);
+        if (!baseMesh) continue;
+        current = applyHoleV2(current, feat, baseMesh, Manifold, wasmApi(), track);
+        continue;
+      }
       const diam = Math.max(0.6, Number(feat.diameter) || 4);
       const radius = diam / 2;
       const maxX = Math.max(0, part.w / 2 - radius - 0.2);
@@ -533,6 +843,68 @@
     return current;
   }
 
+  // Where an outside thread sits on the part's own Y axis: from the bottom or from the top, with an offset and a length.
+  function threadZone(part, th) {
+    const total = Math.max(0.1, part.h);
+    const length = Math.max(0.5, Math.min(Number(th.length) || total, total));
+    const offset = Math.max(0, Math.min(Number(th.offset) || 0, total - length));
+    const y0 = th.start === 'top' ? total - offset - length : offset;
+    return { y0, y1: y0 + length, length };
+  }
+
+  // The solid of an outside thread, standing on z = 0 and rising to z = length, one twist per pitch.
+  function boltThreadSolid(Manifold, wasm, track, th, length) {
+    const F = root.SnapPartFasteners;
+    const pitch = Math.max(0.2, Number(th.pitch) || 1);
+    const loop = wasmCircleLoop(96, (u) => (F ? F.boltRadius(u, th) : th.major / 2));
+    const section = track.keep(new wasm.CrossSection([loop], 'Positive'));
+    const turns = length / pitch;
+    const divisions = Math.max(2, Math.min(900, Math.ceil(turns * 18)));
+    return track.keep(Manifold.extrude(section, length, divisions, 360 * turns));
+  }
+
+  // Real thread geometry: everything in the thread zone that lies outside the thread profile is removed.
+  function applyThreads(solid, part, Manifold, track) {
+    const threads = part.threads || [];
+    if (!threads.length) return solid;
+    const wasm = wasmApi();
+    let current = solid;
+    for (let n = 0; n < threads.length; n++) {
+      const th = threads[n];
+      if (!(Number(th.major) > 0) || !(Number(th.minor) > 0) || !(Number(th.pitch) > 0)) continue;
+      const zone = threadZone(part, th);
+      const reach = Math.max(part.w, part.d) / 2 + 1;
+      let sleeve = track.keep(Manifold.cylinder(zone.length, reach, reach, 64, false));
+      const profile = boltThreadSolid(Manifold, wasm, track, th, zone.length + 0.0);
+      sleeve = track.keep(sleeve.subtract(profile));
+      // z is the thread axis in the cutter frame; the part's axis is Y.
+      sleeve = track.keep(sleeve.rotate(-90, 0, 0));
+      sleeve = track.keep(sleeve.translate([0, zone.y0, 0]));
+      const next = track.keep(current.subtract(sleeve));
+      if (!next.isEmpty()) current = next;
+    }
+    return current;
+  }
+
+  // Just the thread solid in the part's local frame, for the live preview.
+  function threadPreviewMesh(part, th) {
+    if (!isReady()) return null;
+    const wasm = wasmApi();
+    const Manifold = wasm.Manifold;
+    const track = bucket();
+    try {
+      const zone = threadZone(part, th);
+      let body = boltThreadSolid(Manifold, wasm, track, th, zone.length);
+      body = track.keep(body.rotate(-90, 0, 0));
+      body = track.keep(body.translate([0, zone.y0, 0]));
+      return extract(body);
+    } catch (err) {
+      return null;
+    } finally {
+      track.free();
+    }
+  }
+
   function applyPins(solid, part, Manifold, track) {
     const pins = part.pins || [];
     let current = solid;
@@ -556,6 +928,7 @@
     try {
       let solid = baseSolid(part, Manifold, track);
       if (!solid || solid.isEmpty()) return null;
+      solid = applyThreads(solid, part, Manifold, track);
       solid = applyBevel(solid, part, Manifold, track);
       solid = applyHollow(solid, part, Manifold, track);
       solid = applyIndents(solid, part, Manifold, track);
@@ -574,7 +947,8 @@
   function buildLocal(part) {
     if (!part || !isReady()) return null;
     const key = signature(part);
-    if (cache.has(key)) return cache.get(key);
+    const hit = recall(key);
+    if (hit !== undefined) return hit;
     const baked = buildFresh(part);
     if (!baked) return null;
     return remember(key, baked);
@@ -953,6 +1327,20 @@
     }
   }
 
+  // The merged part keeps the colour of the biggest piece that went into it.
+  function largestPartColor(parts) {
+    let best = null;
+    let bestVolume = -1;
+    parts.forEach((part) => {
+      const volume = Math.max(0, part.w || 0) * Math.max(0, part.h || 0) * Math.max(0, part.d || 0);
+      if (part.color != null && volume > bestVolume) {
+        best = part.color;
+        bestVolume = volume;
+      }
+    });
+    return best == null ? 0x60a5fa : best;
+  }
+
   function mergeParts(parts) {
     const wasm = wasmApi();
     if (!wasm || !parts || parts.length < 2) return null;
@@ -983,7 +1371,7 @@
         acc = acc ? track.keep(acc.add(solid)) : solid;
       }
       if (!acc || acc.isEmpty()) return null;
-      return meshPartFromSolid(acc, 'Merged Solid', 0x60a5fa, { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, dropToBed: false });
+      return meshPartFromSolid(acc, 'Merged Solid', largestPartColor(parts), { x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0, dropToBed: false });
     } catch (err) {
       root.SnapPartMeshError = err && err.message ? String(err.message) : 'merge-failed';
       return null;
@@ -1037,10 +1425,16 @@
     let best = Infinity;
     (parts || []).forEach((other) => {
       if (!other || other.id === moving.id) return;
-      const overlapX = Math.abs(x - other.x) < (other.w / 2 + moving.w / 2 - 2);
-      const overlapZ = Math.abs(z - other.z) < (other.d / 2 + moving.d / 2 - 2);
+      // Hysteresis: a part that is already the stack target is kept until the
+      // moving part is clearly off it (6 mm of slack), while a new target needs a
+      // clear overlap (2 mm). Without the gap, a part resting near an edge
+      // flipped between "on top" and "on the plate" on every mouse move.
+      const slack = opts && opts.targetId != null && opts.targetId === other.id ? 4 : -2;
+      const overlapX = Math.abs(x - other.x) < (other.w / 2 + moving.w / 2 + slack);
+      const overlapZ = Math.abs(z - other.z) < (other.d / 2 + moving.d / 2 + slack);
       if (!overlapX || !overlapZ) return;
-      const dist = (x - other.x) * (x - other.x) + (z - other.z) * (z - other.z);
+      let dist = (x - other.x) * (x - other.x) + (z - other.z) * (z - other.z);
+      if (slack > 0) dist -= 1e6;
       if (dist < best) {
         best = dist;
         stacked = other;
@@ -1067,7 +1461,7 @@
     } else {
       y = 0;
     }
-    return { x, y, z, hud, lifts };
+    return { x, y, z, hud, lifts, targetId: stacked && mode !== 'bed' ? stacked.id : null };
   }
 
   function toBuffer(data) {
@@ -1095,11 +1489,211 @@
       for (let i = 0; i < names.length; i++) {
         if (!/\.model$/i.test(names[i])) continue;
         const text = fflate.strFromU8(files[names[i]]);
-        const match = text.match(/<model\b[^>]*\bunit="([^"]+)"/i);
-        if (match && UNIT_TO_MM[match[1]] != null) return UNIT_TO_MM[match[1]];
+        const match = text.match(/<model\b[^>]*?\bunit\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+        const unit = match ? String(match[1] != null ? match[1] : match[2]).trim().toLowerCase() : '';
+        if (unit && UNIT_TO_MM[unit] != null) return UNIT_TO_MM[unit];
       }
     } catch (err) { /* loader will report the failure */ }
     return 1;
+  }
+
+  // ---- 3MF reader (core + Production Extension) ----------------------------
+  // Slicers such as Bambu Studio and PrusaSlicer write the root model with
+  // <component p:path="/3D/Objects/x.model" objectid="1"/> entries and keep the
+  // meshes in separate model files. three's loader does not follow those, so this
+  // reader resolves them itself. It works on text only, so it also runs in node.
+  function xmlAttrs(tag) {
+    const attrs = {};
+    const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    let m;
+    while ((m = re.exec(tag))) attrs[m[1].toLowerCase()] = m[2] != null ? m[2] : m[3];
+    return attrs;
+  }
+
+  function attrPath(attrs) {
+    const p = attrs['p:path'] || attrs.path;
+    return p ? String(p).replace(/^\/+/, '') : '';
+  }
+
+  function matrixFrom(text) {
+    if (!text) return null;
+    const n = String(text).trim().split(/\s+/).map(Number);
+    if (n.length !== 12 || n.some((v) => !isFinite(v))) return null;
+    return n;
+  }
+
+  // 3MF transforms are row-vector: p' = p * M, with M's last row the translation.
+  function applyMatrix(m, x, y, z) {
+    return [
+      x * m[0] + y * m[3] + z * m[6] + m[9],
+      x * m[1] + y * m[4] + z * m[7] + m[10],
+      x * m[2] + y * m[5] + z * m[8] + m[11],
+    ];
+  }
+
+  function multiplyMatrix(a, b) {
+    // Result of applying a first, then b.
+    const A = a || [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+    const B = b || [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+    const out = new Array(12);
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        out[r * 3 + c] = A[r * 3] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c];
+      }
+    }
+    for (let c = 0; c < 3; c++) {
+      out[9 + c] = A[9] * B[c] + A[10] * B[3 + c] + A[11] * B[6 + c] + B[9 + c];
+    }
+    return out;
+  }
+
+  function determinant3(m) {
+    return m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+  }
+
+  function parseModelText(text, path, store) {
+    const unitMatch = text.match(/<model\b[^>]*?\bunit\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const unit = unitMatch ? String(unitMatch[1] != null ? unitMatch[1] : unitMatch[2]).trim().toLowerCase() : '';
+    const scale = unit && UNIT_TO_MM[unit] != null ? UNIT_TO_MM[unit] : 1;
+    const objectRe = /<object\b([^>]*?)(?:\/>|>([\s\S]*?)<\/object>)/gi;
+    let match;
+    while ((match = objectRe.exec(text))) {
+      const attrs = xmlAttrs(match[1]);
+      const body = match[2] || '';
+      const entry = { id: attrs.id, type: (attrs.type || 'model').toLowerCase(), scale, positions: null, triangles: null, components: [] };
+      const meshMatch = body.match(/<mesh\b[\s\S]*?<\/mesh>/i);
+      if (meshMatch) {
+        const mesh = meshMatch[0];
+        const vertices = [];
+        const vRe = /<vertex\b([^>]*?)\/?>/gi;
+        let v;
+        while ((v = vRe.exec(mesh))) {
+          const a = xmlAttrs(v[1]);
+          vertices.push(Number(a.x), Number(a.y), Number(a.z));
+        }
+        const tris = [];
+        const tRe = /<triangle\b([^>]*?)\/?>/gi;
+        let t;
+        while ((t = tRe.exec(mesh))) {
+          const a = xmlAttrs(t[1]);
+          tris.push(Number(a.v1), Number(a.v2), Number(a.v3));
+        }
+        entry.positions = vertices;
+        entry.triangles = tris;
+      }
+      const cRe = /<component\b([^>]*?)\/?>/gi;
+      let c;
+      while ((c = cRe.exec(body))) {
+        const a = xmlAttrs(c[1]);
+        entry.components.push({ id: a.objectid, path: attrPath(a), transform: matrixFrom(a.transform) });
+      }
+      store[path + '|' + attrs.id] = entry;
+    }
+  }
+
+  function parse3MF(files, baseName) {
+    const fflate = root.fflate;
+    const textOf = (name) => fflate.strFromU8(files[name]);
+    const names = Object.keys(files);
+    const lookup = {};
+    names.forEach((n) => { lookup[n.replace(/^\/+/, '').toLowerCase()] = n; });
+    const fileFor = (path) => lookup[String(path).replace(/^\/+/, '').toLowerCase()];
+
+    let rootPath = '';
+    const relsName = fileFor('_rels/.rels');
+    if (relsName) {
+      const rels = textOf(relsName);
+      const relRe = /<Relationship\b([^>]*?)\/?>/gi;
+      let r;
+      while ((r = relRe.exec(rels))) {
+        const a = xmlAttrs(r[1]);
+        if (a.type && /3dmodel$/i.test(a.type) && a.target) { rootPath = String(a.target).replace(/^\/+/, ''); break; }
+      }
+    }
+    if (!rootPath || !fileFor(rootPath)) rootPath = '3D/3dmodel.model';
+    if (!fileFor(rootPath)) {
+      const first = names.find((n) => /\.model$/i.test(n));
+      if (!first) return null;
+      rootPath = first.replace(/^\/+/, '');
+    }
+
+    const store = {};
+    const loaded = {};
+    const loadModel = (path) => {
+      const key = String(path).replace(/^\/+/, '');
+      if (loaded[key]) return;
+      loaded[key] = true;
+      const name = fileFor(key);
+      if (!name) return;
+      parseModelText(textOf(name), key, store);
+    };
+    loadModel(rootPath);
+    const rootText = textOf(fileFor(rootPath));
+    // Pull in every model file the root points at, plus any others in the archive.
+    names.forEach((n) => { if (/\.model$/i.test(n)) loadModel(n); });
+
+    const buildMatch = rootText.match(/<build\b[^>]*>([\s\S]*?)<\/build>/i);
+    const items = [];
+    if (buildMatch) {
+      const itemRe = /<item\b([^>]*?)\/?>/gi;
+      let it;
+      while ((it = itemRe.exec(buildMatch[1]))) {
+        const a = xmlAttrs(it[1]);
+        if (a.printable === '0') continue;
+        items.push({ id: a.objectid, path: attrPath(a) || rootPath, transform: matrixFrom(a.transform) });
+      }
+    }
+    if (!items.length) {
+      Object.keys(store).forEach((key) => {
+        if (key.indexOf(rootPath + '|') !== 0) return;
+        const entry = store[key];
+        if (entry.type === 'model' || entry.type === 'solidsupport') items.push({ id: entry.id, path: rootPath, transform: null });
+      });
+    }
+
+    const objects = [];
+    items.forEach((item, index) => {
+      const positions = [];
+      const indices = [];
+      const emit = (entry, matrix, depth) => {
+        const total = multiplyMatrix(matrix, null);
+        if (entry.positions && entry.triangles) {
+          const flip = determinant3(total) < 0;
+          const base = positions.length / 3;
+          const count = entry.positions.length / 3;
+          for (let i = 0; i < count; i++) {
+            const p = applyMatrix(total, entry.positions[i * 3], entry.positions[i * 3 + 1], entry.positions[i * 3 + 2]);
+            // Convert z-up to the editor's y-up, and millimetres.
+            const s = entry.scale;
+            positions.push(p[0] * s, p[2] * s, -p[1] * s);
+          }
+          for (let i = 0; i + 2 < entry.triangles.length; i += 3) {
+            const a = entry.triangles[i];
+            const b = entry.triangles[i + 1];
+            const c = entry.triangles[i + 2];
+            if (!(a >= 0 && b >= 0 && c >= 0 && a < count && b < count && c < count)) continue;
+            if (flip) indices.push(base + a, base + c, base + b);
+            else indices.push(base + a, base + b, base + c);
+          }
+        }
+        if (depth > 16) return;
+        entry.components.forEach((comp) => {
+          const path = comp.path || entry.__path;
+          const child = store[(comp.path || entry.__path) + '|' + comp.id];
+          if (!child) return;
+          child.__path = path;
+          emit(child, multiplyMatrix(comp.transform, total), depth + 1);
+        });
+      };
+      const entry = store[item.path + '|' + item.id];
+      if (!entry || entry.type === 'support') return;
+      entry.__path = item.path;
+      emit(entry, item.transform, 0);
+      if (positions.length >= 9 && indices.length >= 3) {
+        objects.push({ name: items.length > 1 ? baseName + ' ' + (index + 1) : baseName, positions, indices, color: null });
+      }
+    });
+    return objects;
   }
 
   function zUpToYUp(x, y, z) {
@@ -1109,50 +1703,108 @@
   function harvest(rootObject, axis, scale) {
     const meshes = [];
     function walk(node) {
-      if (node.isMesh && node.geometry) meshes.push(node);
+      if (node.isMesh && node.geometry && node.geometry.getAttribute('position')) meshes.push(node);
       (node.children || []).forEach(walk);
     }
     walk(rootObject);
-    const positions = [];
-    const indices = [];
-    let color = null;
+    // Size the output once and fill it by index. Pushing three numbers per vertex
+    // and cloning every geometry made big imports freeze the window.
+    let vertexTotal = 0;
+    let indexTotal = 0;
     meshes.forEach((mesh) => {
-      const source = mesh.geometry.clone();
+      const attr = mesh.geometry.getAttribute('position');
+      vertexTotal += attr.count;
+      indexTotal += mesh.geometry.index ? mesh.geometry.index.count : attr.count;
+    });
+    // These stay plain arrays: the undo history snapshots parts with JSON.stringify.
+    const positions = new Array(vertexTotal * 3);
+    const indices = new Array(indexTotal);
+    let color = null;
+    let vOut = 0;
+    let iOut = 0;
+    meshes.forEach((mesh) => {
+      const geometry = mesh.geometry;
+      const attr = geometry.getAttribute('position');
       mesh.updateWorldMatrix(true, false);
-      source.applyMatrix4(mesh.matrixWorld);
-      const attr = source.getAttribute('position');
-      if (!attr) {
-        source.dispose();
-        return;
-      }
-      const base = positions.length / 3;
+      const m = mesh.matrixWorld.elements;
+      const base = vOut;
       for (let i = 0; i < attr.count; i++) {
-        let x = attr.getX(i) * scale;
-        let y = attr.getY(i) * scale;
-        let z = attr.getZ(i) * scale;
+        const px = attr.getX(i);
+        const py = attr.getY(i);
+        const pz = attr.getZ(i);
+        const w = 1 / (m[3] * px + m[7] * py + m[11] * pz + m[15]);
+        let x = (m[0] * px + m[4] * py + m[8] * pz + m[12]) * w * scale;
+        let y = (m[1] * px + m[5] * py + m[9] * pz + m[13]) * w * scale;
+        let z = (m[2] * px + m[6] * py + m[10] * pz + m[14]) * w * scale;
         if (axis === 'zup') {
-          const converted = zUpToYUp(x, y, z);
-          x = converted[0];
-          y = converted[1];
-          z = converted[2];
+          const t = y;
+          y = z;
+          z = -t;
         }
-        positions.push(x, y, z);
+        positions[vOut * 3] = x;
+        positions[vOut * 3 + 1] = y;
+        positions[vOut * 3 + 2] = z;
+        vOut += 1;
       }
-      if (source.index) {
-        const index = source.index.array;
-        for (let i = 0; i < index.length; i++) indices.push(index[i] + base);
+      if (geometry.index) {
+        const index = geometry.index;
+        for (let i = 0; i < index.count; i++) indices[iOut++] = index.getX(i) + base;
       } else {
-        for (let i = 0; i < attr.count; i++) indices.push(base + i);
+        for (let i = 0; i < attr.count; i++) indices[iOut++] = base + i;
       }
       if (color == null && mesh.material && mesh.material.color && mesh.material.color.getHex) {
         color = mesh.material.color.getHex();
       }
-      source.dispose();
     });
     return { positions, indices, color };
   }
 
-  function placeOnBed(objects, bed) {
+  // Footprint of a part on the plate, using its real mesh bounds when it has them.
+  function footprintOf(part) {
+    let box = null;
+    try { box = worldBounds(part); } catch (err) { box = null; }
+    if (box) return { minX: box.min[0], maxX: box.max[0], minZ: box.min[2], maxZ: box.max[2] };
+    const hw = (part.w || 0) / 2;
+    const hd = (part.d || 0) / 2;
+    return { minX: (part.x || 0) - hw, maxX: (part.x || 0) + hw, minZ: (part.z || 0) - hd, maxZ: (part.z || 0) + hd };
+  }
+
+  // Find the plate position closest to the centre where a footprint of the given
+  // size does not overlap anything already on the plate. Falls back to the centre
+  // when the plate is full, so an import is never lost.
+  function freeSpot(width, depth, bed, existing, target) {
+    const goal = target || { x: 0, z: 0 };
+    const parts = (existing || []).filter((part) => part && part.w > 0 && part.d > 0);
+    if (!parts.length) return { x: goal.x, z: goal.z, moved: false };
+    const boxes = parts.map(footprintOf);
+    const gap = 3;
+    const halfW = (bed.w || 220) / 2;
+    const halfD = (bed.d || 220) / 2;
+    const free = (x, z) => {
+      if (x - width / 2 < -halfW || x + width / 2 > halfW || z - depth / 2 < -halfD || z + depth / 2 > halfD) return false;
+      for (let i = 0; i < boxes.length; i++) {
+        const b = boxes[i];
+        if (x + width / 2 + gap > b.minX && x - width / 2 - gap < b.maxX && z + depth / 2 + gap > b.minZ && z - depth / 2 - gap < b.maxZ) return false;
+      }
+      return true;
+    };
+    if (free(goal.x, goal.z)) return { x: goal.x, z: goal.z, moved: false };
+    const step = 5;
+    let best = null;
+    let bestDist = Infinity;
+    for (let x = -halfW; x <= halfW; x += step) {
+      for (let z = -halfD; z <= halfD; z += step) {
+        const dist = (x - goal.x) * (x - goal.x) + (z - goal.z) * (z - goal.z);
+        if (dist < bestDist && free(x, z)) {
+          best = { x, z };
+          bestDist = dist;
+        }
+      }
+    }
+    return best ? { x: best.x, z: best.z, moved: true } : { x: goal.x, z: goal.z, moved: false };
+  }
+
+  function placeOnBed(objects, bed, existing) {
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     objects.forEach((object) => {
       const pos = object.positions;
@@ -1166,17 +1818,23 @@
     const sizeX = maxX - minX;
     const sizeY = maxY - minY;
     const sizeZ = maxZ - minZ;
-    const limit = Math.min(bed.w || 220, bed.d || 220) * 0.92;
-    const maxDim = Math.max(sizeX, sizeY, sizeZ);
-    const fit = maxDim > limit && maxDim > 0 ? limit / maxDim : 1;
+    // Fit the whole import inside the plate footprint and under the build height.
+    const bedW = bed.w || 220;
+    const bedD = bed.d || 220;
+    const bedH = bed.h || 250;
+    let fit = 1;
+    if (sizeX > 0) fit = Math.min(fit, (bedW * 0.92) / sizeX);
+    if (sizeZ > 0) fit = Math.min(fit, (bedD * 0.92) / sizeZ);
+    if (sizeY > 0) fit = Math.min(fit, (bedH * 0.98) / sizeY);
     const cx = (minX + maxX) / 2;
     const cz = (minZ + maxZ) / 2;
+    const spot = freeSpot(sizeX * fit, sizeZ * fit, bed, existing);
     objects.forEach((object) => {
       const pos = object.positions;
       for (let i = 0; i < pos.length; i += 3) {
-        pos[i] = (pos[i] - cx) * fit;
+        pos[i] = (pos[i] - cx) * fit + spot.x;
         pos[i + 1] = (pos[i + 1] - minY) * fit;
-        pos[i + 2] = (pos[i + 2] - cz) * fit;
+        pos[i + 2] = (pos[i + 2] - cz) * fit + spot.z;
       }
     });
     const palette = [0x38bdf8, 0x818cf8, 0x34d399, 0xf472b6, 0xfbbf24, 0xf97316];
@@ -1214,7 +1872,7 @@
         mesh: { positions: local, indices: object.indices },
       };
     });
-    return { parts, scaled: fit !== 1, scale: fit };
+    return { parts, scaled: fit !== 1, scale: fit, moved: spot.moved };
   }
 
   function groupToObjects(group, axis, scale, baseName, perChild) {
@@ -1242,7 +1900,7 @@
     return String(name || 'Imported').replace(/\.[^.]+$/, '') || 'Imported';
   }
 
-  function parseFile(filename, data, bed) {
+  function parseFile(filename, data, bed, existing) {
     const THREE = root.THREE;
     const ext = extensionOf(filename);
     if (ext !== 'stl' && ext !== '3mf' && ext !== 'obj') {
@@ -1265,16 +1923,24 @@
         if (!objects.length) objects = groupToObjects(group, 'yup', 1, baseNameOf(filename), false);
         disposeGroup(group);
       } else {
-        const scale = readUnitScale(buffer);
-        const group = new THREE.ThreeMFLoader().parse(buffer);
-        objects = groupToObjects(group, 'zup', scale, baseNameOf(filename), true);
-        disposeGroup(group);
+        let own = null;
+        try {
+          if (root.fflate) own = parse3MF(root.fflate.unzipSync(new Uint8Array(buffer)), baseNameOf(filename));
+        } catch (err) { own = null; }
+        if (own && own.length) {
+          objects = own;
+        } else {
+          const scale = readUnitScale(buffer);
+          const group = new THREE.ThreeMFLoader().parse(buffer);
+          objects = groupToObjects(group, 'zup', scale, baseNameOf(filename), true);
+          disposeGroup(group);
+        }
       }
       if (!objects.length) return { error: 'That file did not contain a 3D mesh.' };
-      const placed = placeOnBed(objects, bedSize);
+      const placed = placeOnBed(objects, bedSize, existing);
       let triangles = 0;
       placed.parts.forEach((part) => { triangles += part.mesh.indices.length / 3; });
-      const scaledNote = placed.scaled ? ' Scaled to fit the build plate.' : '';
+      const scaledNote = (placed.scaled ? ' Scaled to fit the build plate.' : '') + (placed.moved ? ' Placed in free space.' : '');
       return {
         parts: placed.parts,
         message: 'Imported ' + filename + ' (' + placed.parts.length + ' part' + (placed.parts.length === 1 ? '' : 's') + ', ' + triangles + ' triangles).' + scaledNote,
@@ -1294,11 +1960,21 @@
     placeDrag,
     surfaceY,
     parseFile,
+    parse3MF,
+    holeLine,
+    threadPreviewMesh,
+    threadZone,
+    lineHits,
+    findFreeSpot: freeSpot,
     takeExportWarning,
     displayTriangles,
     worldBounds,
     worldToLocal,
     rotateXYZ,
-    clearCache() { cache.clear(); },
+    rotationAxisOf,
+    rotateXYZInverse,
+    dragRotationDelta,
+    clearCache() { cache.clear(); cacheCounters.hits = 0; cacheCounters.misses = 0; cacheCounters.evictions = 0; },
+    cacheStats() { return { size: cache.size, limit: CACHE_LIMIT, hits: cacheCounters.hits, misses: cacheCounters.misses, evictions: cacheCounters.evictions }; },
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

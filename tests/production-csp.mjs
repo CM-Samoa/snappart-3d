@@ -7,16 +7,19 @@ import { assess } from './check-screenshot.mjs';
 
 const root = path.resolve('dist');
 const shot = path.resolve('test-results/production.png');
-const CSP = [
-  "default-src 'self'",
-  "connect-src 'self' http: https:",
-  "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' 'nonce-snappart'",
-  "style-src 'self' 'nonce-styletest'",
-  "style-src-attr 'unsafe-inline'",
-  "img-src 'self' data: blob:",
-  "font-src 'self' data:",
-  "worker-src 'self' blob:",
-].join('; ');
+// Test the policy the app ships. Tauri adds a nonce to inline scripts and styles at
+// build time, so the test adds nonce sources to the same policy. ipc: entries are
+// harmless in a browser and stay in so the policy under test is the real one.
+const shipped = JSON.parse(fs.readFileSync(path.resolve('src-tauri/tauri.conf.json'), 'utf8')).app.security.csp;
+const CSP = shipped
+  .replace("script-src 'self'", "script-src 'self' 'nonce-snappart'")
+  .replace("style-src 'self'", "style-src 'self' 'nonce-styletest'");
+// 'unsafe-eval' stays: manifold-3d's WebAssembly glue builds functions with new
+// Function, and the modeling tools do not start without it (checked by dropping it).
+if (/(^|[\s;])https?:([\s;]|$)|\*/.test(CSP)) throw new Error('the shipped CSP allows open network access: ' + CSP);
+for (const need of ["object-src 'none'", "base-uri 'none'", "form-action 'none'"]) {
+  if (!CSP.includes(need)) throw new Error('the shipped CSP is missing ' + need);
+}
 
 if (!fs.existsSync(path.join(root, 'index.html'))) {
   const built = spawnSync('npm', ['run', 'build'], { stdio: 'inherit', shell: true });
@@ -95,6 +98,29 @@ try {
   if (state.errors.length) problems.push(state.errors.join('\n'));
   if (state.asideWidth !== '384px') problems.push('inspector width is ' + state.asideWidth);
   if (state.headerHeight !== '64px') problems.push('toolbar height is ' + state.headerHeight);
+  // Real work under the shipped policy: modeling uses WebAssembly and an export
+  // builds a file. Neither may be blocked.
+  const work = await page.evaluate(async () => {
+    const app = window.SnapPartApp;
+    await app.seedParts([
+      { name: 'A', shape: 'box', w: 30, d: 20, h: 12, x: -6 },
+      { name: 'B', shape: 'box', w: 20, d: 30, h: 8, x: 8, z: 4 },
+    ]);
+    await app.combineSelected();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const merged = app.getParts().find((part) => part.name === 'Merged Solid');
+    const stl = app.exportSTL();
+    return { merged: !!merged, bytes: stl ? stl.length : 0 };
+  });
+  if (!work.merged || work.bytes < 200) problems.push('modeling or export failed under the CSP ' + JSON.stringify(work));
+  // The webview must not be able to reach the network on its own.
+  const reachable = await page.evaluate(() => fetch('https://example.com/', { mode: 'no-cors' }).then(() => true, () => false));
+  if (reachable) problems.push('the CSP let the page fetch https://example.com');
+  const blocked = problems.filter((item) => /Content Security Policy|Refused to connect/.test(item));
+  for (const item of blocked) {
+    const at = problems.indexOf(item);
+    if (/example\.com/.test(item)) problems.splice(at, 1);
+  }
   await page.screenshot({ path: shot });
   const pixels = assess(shot);
   console.log(JSON.stringify(pixels));

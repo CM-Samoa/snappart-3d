@@ -13,8 +13,15 @@ on:
         required: true
         type: string
 
+# Read-only by default. Only the jobs that publish a release ask for write access.
 permissions:
-  contents: write
+  contents: read
+
+# A new push to a pull request replaces its older, still-running checks. Release
+# runs for tags are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -60,15 +67,22 @@ jobs:
         run: npm ci
       - name: Install Edge WebDriver
         run: |
-          cargo install --git https://github.com/chippers/msedgedriver-tool
+          cargo install --locked --git https://github.com/chippers/msedgedriver-tool --rev 8c4b34f51b45f5cf08013366d703de464ab871d1
           & "$HOME/.cargo/bin/msedgedriver-tool.exe"
           $PWD.Path >> $env:GITHUB_PATH
       - name: Install tauri-driver
-        run: cargo install tauri-driver --locked
+        run: cargo install tauri-driver --locked --version 2.2.0
       - name: Install gsudo
         run: winget install --id gerardog.gsudo --exact --version 2.6.1 --source winget --installer-type wix --silent --accept-package-agreements --accept-source-agreements
       - name: Build the release executable
         run: npx tauri build
+      - name: Upload the Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: snappart-3d-windows-installer
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -93,6 +107,9 @@ jobs:
 
   macos-smoke:
     name: Packaged app (macOS)
+    # The Mac installer is built separately on a Mac, so the hosted macOS job
+    # does not run for pull requests or v* release tags.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: macos-latest
     needs: test
     timeout-minutes: 50
@@ -123,6 +140,8 @@ jobs:
 
   release-windows:
     name: Publish Windows installers
+    permissions:
+      contents: write
     needs: [test, windows-smoke]
     if: >-
       (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') &&
@@ -137,6 +156,17 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
+      - name: Write the release notes
+        id: notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          {
+            echo 'body<<RELEASE_NOTES_EOF'
+            node scripts/release-notes.mjs "$RELEASE_TAG"
+            echo 'RELEASE_NOTES_EOF'
+          } >> "$GITHUB_OUTPUT"
       - name: Publish installers
         uses: tauri-apps/tauri-action@v0
         env:
@@ -146,27 +176,12 @@ jobs:
           releaseName: SnapPart 3D ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseDraft: false
           prerelease: false
-          releaseBody: |
-            SnapPart 3D 0.1.5. A ResizeObserver browser warning no longer covers the window. AI Help snaps into the tool dock and resizes with the other panels. Imported meshes stay the real shape. Ollama does not ask for an API key. Combine keeps each part where it was. Export writes a file for every mesh the app created, including a hollow open-top box. This release also adds stretch and rotate handles, Z angle snaps, fastener holes, a full cut plane, an indent height slider, drops onto hollow parts, rebindable shortcuts, and a history timeline.
-
-            Version 0.1.1 imported files as blocks and failed to export a hollow plate. Version 0.1.0 opened a blank window.
-
-            The build plate starts empty. Import reads binary and ASCII STL, 3MF (including several objects, components, transforms, and units), and OBJ. Export writes millimeter Z-up STL and a 3MF package that includes holes, pockets, shells, and edge breaks in the mesh.
-
-            The AI panel defaults to local Ollama and can also use another Ollama server, OpenAI, Gemini, OpenRouter, Groq, LM Studio, a custom OpenAI-compatible endpoint, or Anthropic. Keys stay on this computer.
-
-            These installers are not code-signed.
-
-            Windows SmartScreen: if you see More info, choose Run anyway. If the only choice is Don't run, unblock the download and open it again:
-
-            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.5_x64-setup.exe"`
-
-            Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
-
-            macOS: right-click the app and choose Open, or run `xattr -dr com.apple.quarantine "/Applications/SnapPart 3D.app"`.
+          releaseBody: ${{ steps.notes.outputs.body }}
 
   release-macos:
     name: Publish macOS installer
+    permissions:
+      contents: write
     needs: [release-windows, macos-smoke]
     if: always() && needs.release-windows.result == 'success' && needs.macos-smoke.result == 'success'
     runs-on: macos-latest
@@ -180,6 +195,17 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - run: npm ci
+      - name: Write the release notes
+        id: notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          {
+            echo 'body<<RELEASE_NOTES_EOF'
+            node scripts/release-notes.mjs "$RELEASE_TAG"
+            echo 'RELEASE_NOTES_EOF'
+          } >> "$GITHUB_OUTPUT"
       - name: Publish installers
         uses: tauri-apps/tauri-action@v0
         env:
@@ -190,30 +216,15 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: --target universal-apple-darwin
-          releaseBody: |
-            SnapPart 3D 0.1.5. A ResizeObserver browser warning no longer covers the window. AI Help snaps into the tool dock and resizes with the other panels. Imported meshes stay the real shape. Ollama does not ask for an API key. Combine keeps each part where it was. Export writes a file for every mesh the app created, including a hollow open-top box. This release also adds stretch and rotate handles, Z angle snaps, fastener holes, a full cut plane, an indent height slider, drops onto hollow parts, rebindable shortcuts, and a history timeline.
-
-            Version 0.1.1 imported files as blocks and failed to export a hollow plate. Version 0.1.0 opened a blank window.
-
-            The build plate starts empty. Import reads binary and ASCII STL, 3MF (including several objects, components, transforms, and units), and OBJ. Export writes millimeter Z-up STL and a 3MF package that includes holes, pockets, shells, and edge breaks in the mesh.
-
-            The AI panel defaults to local Ollama and can also use another Ollama server, OpenAI, Gemini, OpenRouter, Groq, LM Studio, a custom OpenAI-compatible endpoint, or Anthropic. Keys stay on this computer.
-
-            These installers are not code-signed.
-
-            Windows SmartScreen: if you see More info, choose Run anyway. If the only choice is Don't run, unblock the download and open it again:
-
-            `Unblock-File "$env:USERPROFILE\Downloads\SnapPart.3D_0.1.5_x64-setup.exe"`
-
-            Or open Properties and tick Unblock. That clears the Mark of the Web. It does not override Smart App Control. When Smart App Control is On, an unsigned installer can be blocked with no Run anyway button. Turning Smart App Control off is a one-way change unless the PC is still in evaluation mode.
-
-            macOS: right-click the app and choose Open, or run `xattr -dr com.apple.quarantine "/Applications/SnapPart 3D.app"`.
+          releaseBody: ${{ steps.notes.outputs.body }}
 
   # Attach a universal disk image to an existing release. Does not edit the
   # release body or replace the Windows installers. macOS 13 runners are gone;
   # macos-15-intel is the free Intel image and can still link both slices.
   macos-universal-dmg:
     name: Universal disk image
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/mac-v')
     runs-on: macos-15-intel
     timeout-minutes: 50
@@ -286,26 +297,39 @@ jobs:
         run: |
           set -euo pipefail
           rel="${GITHUB_REF_NAME#mac-}"
+          export SNAPPART_VERSION="${rel#v}"
+          verify="$RUNNER_TEMP/verify-release.py"
+          cat > "$verify" << 'PY'
+          import json, os, pathlib, sys
+          phase = sys.argv[1]
+          before = json.loads(sys.argv[2])
+          version = os.environ["SNAPPART_VERSION"]
+          windows = {
+              "SnapPart.3D_%s_x64-setup.exe" % version,
+              "SnapPart.3D_%s_x64_en-US.msi" % version,
+          }
+          if before["draft"]:
+              raise SystemExit("The release is a draft")
+          if not windows.issubset(set(before["names"])):
+              raise SystemExit("Windows assets for " + version + " were not on the release before the upload, have " + ", ".join(sorted(before["names"])))
+          if phase == "after":
+              after = json.loads(sys.argv[3])
+              dmg = pathlib.Path(sys.argv[4]).name
+              if before["body"] != after["body"]:
+                  raise SystemExit("The release notes changed")
+              if "prototype" in after["body"].lower():
+                  raise SystemExit("The release notes say prototype")
+              if after["draft"]:
+                  raise SystemExit("The release is a draft")
+              names = set(after["names"])
+              for required in sorted(windows | {dmg}):
+                  if required not in names:
+                      raise SystemExit("Missing release asset: " + required + " have " + ", ".join(sorted(names)))
+              print("attached", dmg)
+          PY
           before=$(gh release view "$rel" --json isDraft,body,assets --jq '{draft:.isDraft,body:.body,names:([.assets[].name]|sort)}')
+          # Check the Windows installers are already there before attaching anything.
+          python3 "$verify" before "$before"
           gh release upload "$rel" "$DMG" --clobber
           after=$(gh release view "$rel" --json isDraft,body,assets --jq '{draft:.isDraft,body:.body,names:([.assets[].name]|sort)}')
-          python3 - "$before" "$after" "$DMG" << 'PY'
-          import json, pathlib, sys
-          before = json.loads(sys.argv[1])
-          after = json.loads(sys.argv[2])
-          dmg = pathlib.Path(sys.argv[3]).name
-          if before["body"] != after["body"]:
-              raise SystemExit("The release notes changed")
-          if "prototype" in after["body"].lower():
-              raise SystemExit("The release notes say prototype")
-          if after["draft"]:
-              raise SystemExit("The release is a draft")
-          names = set(after["names"])
-          for required in ("SnapPart.3D_0.1.3_x64-setup.exe", "SnapPart.3D_0.1.3_x64_en-US.msi", dmg):
-              if required not in names:
-                  raise SystemExit("Missing release asset: " + required + " have " + ", ".join(sorted(names)))
-          windows = {"SnapPart.3D_0.1.3_x64-setup.exe", "SnapPart.3D_0.1.3_x64_en-US.msi"}
-          if not windows.issubset(set(before["names"])):
-              raise SystemExit("Windows assets were not on the release before the upload")
-          print("attached", dmg)
-          PY
+          python3 "$verify" after "$before" "$after" "$DMG"

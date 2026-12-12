@@ -11,6 +11,24 @@
       large: { name: 'Large Format (350×320)', w: 350, d: 320, h: 325 }
     };
 
+    // three.js gives a directional light a shadow camera that is only 10 units
+    // wide, and this scene is measured in millimeters. Size it to the build volume
+    // so shadows cover the whole plate, and add a depth bias and a normal bias so
+    // flat faces do not shadow themselves in stripes (shadow acne).
+    const fitShadowToBed = (light, bed) => {
+      const reach = Math.hypot(bed.w / 2, bed.d / 2, bed.h) + 20;
+      const shadow = light.shadow;
+      shadow.camera.left = -reach;
+      shadow.camera.right = reach;
+      shadow.camera.top = reach;
+      shadow.camera.bottom = -reach;
+      shadow.camera.near = 1;
+      shadow.camera.far = light.position.length() + reach + 20;
+      shadow.camera.updateProjectionMatrix();
+      shadow.bias = -0.0005;
+      shadow.normalBias = 0.5;
+    };
+
     const APP_THEMES = {
       slate: {
         label: 'Dark Slate',
@@ -38,37 +56,183 @@
       }
     };
 
-    // Clearance: ISO 273. Nuts: ISO 4032. Metric pitch: ISO 261. Inch: ASME B1.1 and ASME B18.2.8.
-    const FASTENERS = {
-      M1: { major: 1, coarse: 0.25, fine: 0.2, close: 1.1, normal: 1.2, loose: 1.3, nutAF: 2.5, nutT: 0.8 },
-      M2: { major: 2, coarse: 0.4, fine: 0.25, close: 2.2, normal: 2.4, loose: 2.6, nutAF: 4, nutT: 1.6 },
-      M3: { major: 3, coarse: 0.5, fine: 0.35, close: 3.2, normal: 3.4, loose: 3.6, nutAF: 5.5, nutT: 2.4 },
-      M4: { major: 4, coarse: 0.7, fine: 0.5, close: 4.3, normal: 4.5, loose: 4.8, nutAF: 7, nutT: 3.2 },
-      M5: { major: 5, coarse: 0.8, fine: 0.5, close: 5.3, normal: 5.5, loose: 5.8, nutAF: 8, nutT: 4.7 },
-      M6: { major: 6, coarse: 1, fine: 0.75, close: 6.4, normal: 6.6, loose: 7, nutAF: 10, nutT: 5.2 },
-      M8: { major: 8, coarse: 1.25, fine: 1, close: 8.4, normal: 9, loose: 10, nutAF: 13, nutT: 6.8 },
-      M10: { major: 10, coarse: 1.5, fine: 1.25, close: 10.5, normal: 11, loose: 12, nutAF: 16, nutT: 8.4 },
-      M12: { major: 12, coarse: 1.75, fine: 1.5, close: 13, normal: 13.5, loose: 14.5, nutAF: 18, nutT: 10.8 },
-      M14: { major: 14, coarse: 2, fine: 1.5, close: 15, normal: 15.5, loose: 16.5, nutAF: 21, nutT: 12.8 },
-      '#4': { major: 2.845, coarse: 0.635, fine: 0.577, close: 3.0, normal: 3.3, loose: 3.6, nutAF: 6.35, nutT: 2.2 },
-      '#8': { major: 4.166, coarse: 0.794, fine: 0.706, close: 4.4, normal: 4.8, loose: 5.2, nutAF: 8.7, nutT: 3.5 },
-      '#12': { major: 5.486, coarse: 0.794, fine: 0.794, close: 5.7, normal: 6.1, loose: 6.6, nutAF: 11.1, nutT: 4.6 },
-      '1/4': { major: 6.35, coarse: 1.27, fine: 0.907, close: 6.6, normal: 7.1, loose: 7.6, nutAF: 11.1, nutT: 5.3 },
-      '5/16': { major: 7.938, coarse: 1.411, fine: 1.058, close: 8.3, normal: 8.7, loose: 9.4, nutAF: 12.7, nutT: 6.6 },
-      '3/8': { major: 9.525, coarse: 1.588, fine: 1.058, close: 9.9, normal: 10.3, loose: 11.1, nutAF: 14.3, nutT: 7.9 },
-      '1/2': { major: 12.7, coarse: 1.954, fine: 1.27, close: 13.1, normal: 13.5, loose: 14.3, nutAF: 19.1, nutT: 10.7 },
-      '5/8': { major: 15.875, coarse: 2.309, fine: 1.411, close: 16.3, normal: 16.7, loose: 17.5, nutAF: 23.8, nutT: 13.5 }
-    };
-    const HOLE_PRESET_DIAMS = {
-      M3: 3.4, M4: 4.5, M5: 5.5, M6: 6.6, '1/4': 7.1
-    };
-    function fastenerHole(id, fit, pitch) {
-      const row = FASTENERS[id];
-      if (!row) return null;
-      const pitchMm = pitch === 'fine' ? row.fine : row.coarse;
-      const clearance = row[fit] || row.normal;
-      const minor = +(row.major - 1.082532 * pitchMm).toFixed(3);
-      return { diameter: clearance, tap: minor, pitch: pitchMm, nutAF: row.nutAF, nutT: row.nutT, major: row.major };
+    // Fastener sizes live in one table: public/vendor/snappart-fasteners.js.
+    const APP_VERSION = '0.1.6';
+    const FAST = window.SnapPartFasteners;
+    const FASTENER_IDS = FAST.TABLE.map((row) => row.id);
+
+    // Which way a hole goes. 'normal' bores straight into the clicked face; x, y and z bore along that axis from the clicked side.
+    function holeDirectionOf(params, part) {
+      const n = params.faceNormal || [0, 1, 0];
+      const origin = params.origin || [0, part ? part.h : 0, 0];
+      const axes = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+      const a = axes[params.axis];
+      if (!a) {
+        const len = Math.hypot(n[0], n[1], n[2]) || 1;
+        return [-n[0] / len, -n[1] / len, -n[2] / len];
+      }
+      const dot = n[0] * a[0] + n[1] * a[1] + n[2] * a[2];
+      let sign;
+      if (Math.abs(dot) > 0.2) sign = dot > 0 ? -1 : 1;
+      else {
+        const c = [0, part ? part.h / 2 : 0, 0];
+        const toward = (c[0] - origin[0]) * a[0] + (c[1] - origin[1]) * a[1] + (c[2] - origin[2]) * a[2];
+        sign = toward >= 0 ? 1 : -1;
+      }
+      return [a[0] * sign, a[1] * sign, a[2] * sign];
+    }
+
+    // Sizes that follow the chosen fastener until the person edits them.
+    function fastenerDefaults(id, fit, series) {
+      const row = FAST.BY_ID[id];
+      if (!row) return {};
+      const spec = FAST.spec(id, fit, series);
+      const pocket = FAST.pocketSizes(row, 0.2);
+      return {
+        diameter: +spec.diameter.toFixed(2),
+        pitch: spec.pitch,
+        threadDepth: +(row.major * 2).toFixed(1),
+        cbDia: pocket.counterboreDia, cbDepth: pocket.counterboreDepth,
+        csDia: pocket.countersinkDia, csAngle: row.flatAngle,
+        nutAcross: pocket.hexAF, nutDepth: pocket.nutDepth,
+      };
+    }
+
+    // Where a click or drag landed on a part, as a hole origin (part-local) and the face normal there.
+    function holePickFromHit(part, hit) {
+      const local = window.SnapPartMesh.worldToLocal(part, hit.point);
+      let normal = [0, 1, 0];
+      if (hit.face && hit.face.normal) {
+        const nw = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+        const nl = window.SnapPartMesh.rotateXYZInverse(nw.x, nw.y, nw.z, part.rx, part.ry, part.rz);
+        const len = Math.hypot(nl[0], nl[1], nl[2]) || 1;
+        normal = [nl[0] / len, nl[1] / len, nl[2] / len];
+      }
+      return { partId: part.id, origin: local.map((v) => +v.toFixed(2)), faceNormal: normal };
+    }
+
+    // A group sitting on a part's face: y points out of the face, the part's own rotation applied. Anything added to
+    // frame.drill is placed in that face's coordinates.
+    function buildFaceFrame(part, origin, normal) {
+      const pivot = new THREE.Group();
+      pivot.position.set(part.x, (part.y || 0) + part.h / 2, part.z);
+      pivot.rotation.set(THREE.MathUtils.degToRad(part.rx || 0), THREE.MathUtils.degToRad(part.ry || 0), THREE.MathUtils.degToRad(part.rz || 0), 'XYZ');
+      const inner = new THREE.Group();
+      inner.position.set(0, -part.h / 2, 0);
+      pivot.add(inner);
+      const y = new THREE.Vector3(normal[0], normal[1], normal[2]).normalize();
+      const helper = Math.abs(y.y) > 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+      const x = new THREE.Vector3().crossVectors(y, helper).normalize();
+      const z = new THREE.Vector3().crossVectors(x, y);
+      const drill = new THREE.Group();
+      drill.matrixAutoUpdate = false;
+      drill.matrix.makeBasis(x, y, z);
+      drill.matrix.setPosition(new THREE.Vector3(origin[0], origin[1], origin[2]));
+      inner.add(drill);
+      return { group: pivot, drill };
+    }
+
+    // Live preview of an outside thread: the real thread solid, drawn over the part.
+    let threadPreviewKey = '';
+    let threadPreviewMesh = null;
+    function buildThreadPreview(part, th) {
+      const key = JSON.stringify([part.w, part.d, part.h, th]);
+      if (key !== threadPreviewKey) {
+        threadPreviewKey = key;
+        try { threadPreviewMesh = window.SnapPartMesh.threadPreviewMesh(part, th); } catch (err) { threadPreviewMesh = null; }
+      }
+      const pivot = new THREE.Group();
+      pivot.position.set(part.x, (part.y || 0) + part.h / 2, part.z);
+      pivot.rotation.set(THREE.MathUtils.degToRad(part.rx || 0), THREE.MathUtils.degToRad(part.ry || 0), THREE.MathUtils.degToRad(part.rz || 0), 'XYZ');
+      const inner = new THREE.Group();
+      inner.position.set(0, -part.h / 2, 0);
+      pivot.add(inner);
+      if (threadPreviewMesh && threadPreviewMesh.indices.length) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(threadPreviewMesh.positions), 3));
+        geo.setIndex(new THREE.BufferAttribute(new Uint32Array(threadPreviewMesh.indices), 1));
+        geo.computeVertexNormals();
+        const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0x7c2d12, transparent: true, opacity: 0.85, depthTest: false, depthWrite: false }));
+        mesh.renderOrder = 20;
+        mesh.userData = { threadPreview: true };
+        inner.add(mesh);
+      }
+      return { group: pivot, ok: !!threadPreviewMesh };
+    }
+
+    // Live preview of the hole in the 3D view: bore, thread, head recess and nut pocket, placed on the part.
+    function buildHolePreview(hp, part, origin, dir, line) {
+      const pivot = new THREE.Group();
+      pivot.position.set(part.x, (part.y || 0) + part.h / 2, part.z);
+      pivot.rotation.set(THREE.MathUtils.degToRad(part.rx || 0), THREE.MathUtils.degToRad(part.ry || 0), THREE.MathUtils.degToRad(part.rz || 0), 'XYZ');
+      const inner = new THREE.Group();
+      inner.position.set(0, -part.h / 2, 0);
+      pivot.add(inner);
+      const z = new THREE.Vector3(dir[0], dir[1], dir[2]).normalize();
+      const helper = Math.abs(z.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      const x = new THREE.Vector3().crossVectors(helper, z).normalize();
+      const y = new THREE.Vector3().crossVectors(z, x);
+      const tIn = line ? line.tMin : 0;
+      const thickness = line ? line.thickness : part.h;
+      const entry = new THREE.Vector3(origin[0], origin[1], origin[2]).addScaledVector(z, tIn);
+      const drill = new THREE.Group();
+      drill.matrixAutoUpdate = false;
+      drill.matrix.makeBasis(x, y, z);
+      drill.matrix.setPosition(entry);
+      inner.add(drill);
+
+      const soft = (color, opacity) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false });
+      const along = (rBack, rFront, z0, z1, segs, material, spin) => {
+        const geo = new THREE.CylinderGeometry(rFront, rBack, Math.max(0.01, z1 - z0), segs || 40);
+        geo.rotateX(Math.PI / 2);
+        if (spin) geo.rotateZ(spin);
+        const mesh = new THREE.Mesh(geo, material);
+        mesh.position.z = (z0 + z1) / 2;
+        mesh.renderOrder = 20;
+        return mesh;
+      };
+      const R = Math.max(0.3, hp.diameter / 2);
+      const blind = hp.type === 'blind';
+      const depth = blind ? Math.max(0.5, Math.min(hp.depth || 5, thickness)) : thickness;
+      const sides = hp.shape === 'polygon' ? Math.max(3, Math.min(12, hp.sides || 6)) : 40;
+      drill.add(along(R, R, -0.4, depth, sides, soft(0xf43f5e, 0.55)));
+      if (hp.fit === 'thread' && hp.preset !== 'custom' && FAST.BY_ID[hp.preset]) {
+        const row = FAST.BY_ID[hp.preset];
+        const td = Math.min(depth, hp.threadDepth || depth);
+        drill.add(along(row.major / 2, row.major / 2, 0, td, 40, soft(0xfda4af, 0.28)));
+      }
+      if (hp.head === 'counterbore') {
+        drill.add(along(hp.cbDia / 2, hp.cbDia / 2, -0.4, Math.min(hp.cbDepth, thickness), 40, soft(0xfb923c, 0.4)));
+      } else if (hp.head === 'countersink' && hp.csDia > hp.diameter) {
+        const half = (hp.csAngle || 90) / 2 * Math.PI / 180;
+        const cone = Math.min(thickness, (hp.csDia / 2 - R) / Math.tan(half));
+        drill.add(along(hp.csDia / 2, R, 0, cone, 40, soft(0xfb923c, 0.4)));
+      }
+      if (hp.nut) {
+        const nd = Math.min(hp.nutDepth, thickness);
+        const z0 = hp.nutSide === 'exit' ? thickness - nd : -0.4;
+        const z1 = hp.nutSide === 'exit' ? thickness + 0.4 : nd;
+        let pocket;
+        if (hp.nutShape === 'square') {
+          pocket = new THREE.Mesh(new THREE.BoxGeometry(hp.nutAcross, hp.nutAcross, z1 - z0), soft(0x38bdf8, 0.4));
+          pocket.position.z = (z0 + z1) / 2;
+          pocket.renderOrder = 20;
+        } else {
+          const rc = hp.nutAcross / Math.cos(Math.PI / 6) / 2;
+          pocket = along(rc, rc, z0, z1, 6, soft(0x38bdf8, 0.4), Math.PI / 2);
+        }
+        if (hp.nutRot) pocket.rotation.z = THREE.MathUtils.degToRad(hp.nutRot);
+        drill.add(pocket);
+      }
+      const knob = new THREE.Mesh(new THREE.SphereGeometry(Math.max(1.6, R * 0.6), 14, 14), new THREE.MeshBasicMaterial({ color: 0xfbbf24, depthTest: false }));
+      knob.renderOrder = 30;
+      knob.userData = { handleType: 'holeMove' };
+      drill.add(knob);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(R + 1.8, 0.7, 10, 32), new THREE.MeshBasicMaterial({ color: 0xfda4af, depthTest: false }));
+      ring.renderOrder = 30;
+      ring.userData = { handleType: 'holeResize' };
+      drill.add(ring);
+      return { group: pivot, handles: [knob, ring] };
     }
 
     const TOOL_BANNERS = {
@@ -101,12 +265,14 @@
       suffix = '',
       accentClass = 'text-sky-300',
       onChangeMm,
-      testId
+      testId,
+      decimals
     }) {
       const factor = isRawUnit ? 1 : (unit === 'in' ? 1 / 25.4 : 1);
-      const displayVal = +(valueMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
-      const displayMin = +(minMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
-      const displayMax = +(maxMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
+      const places = decimals != null ? (isRawUnit ? decimals : (unit === 'in' ? decimals + 2 : decimals)) : (isRawUnit ? 1 : (unit === 'in' ? 3 : 1));
+      const displayVal = +(valueMm * factor).toFixed(places);
+      const displayMin = +(minMm * factor).toFixed(places);
+      const displayMax = +(maxMm * factor).toFixed(places);
       const displayStep = +(stepMm * factor).toFixed(isRawUnit ? 1 : (unit === 'in' ? 3 : 2));
 
       const [draft, setDraft] = useState(String(displayVal));
@@ -193,12 +359,16 @@
       { id: 'viewIso', label: 'Isometric view', combos: ['4', 'Numpad4'] },
       { id: 'combine', label: 'Combine', combos: ['Ctrl+G'] },
       { id: 'hole', label: 'Hole', combos: ['H'] },
+      { id: 'thread', label: 'Add thread', combos: ['T'] },
       { id: 'cut', label: 'Cut / split', combos: ['C'] },
       { id: 'indent', label: 'Indent', combos: ['I'] },
       { id: 'bevel', label: 'Round edges', combos: ['B'] },
       { id: 'hollow', label: 'Hollow', combos: ['K'] },
       { id: 'mirror', label: 'Mirror', combos: ['X'] },
+      { id: 'new', label: 'New project', combos: ['Ctrl+N'] },
+      { id: 'open', label: 'Open project', combos: ['Ctrl+O'] },
       { id: 'save', label: 'Save project', combos: ['Ctrl+S'] },
+      { id: 'saveAs', label: 'Save project as', combos: ['Ctrl+Shift+S'] },
       { id: 'export', label: 'Export', combos: ['Ctrl+E'] },
       { id: 'nudgeLeft', label: 'Nudge left', combos: ['ArrowLeft'] },
       { id: 'nudgeRight', label: 'Nudge right', combos: ['ArrowRight'] },
@@ -276,24 +446,57 @@
       const [xrayMode, setXrayMode] = useState(false);
       const [stackMode, setStackMode] = useState('top'); // 'top' | 'below' | 'bed'
       const [handPanMode, setHandPanMode] = useState(false);
+      // File menu and the open project
+      const [docName, setDocName] = useState('Untitled');
+      const [docPath, setDocPath] = useState('');
+      const [docDirty, setDocDirty] = useState(false);
+      const [fileMenuOpen, setFileMenuOpen] = useState(false);
+      const [recentFiles, setRecentFiles] = useState([]);
+      const [unsavedAsk, setUnsavedAsk] = useState(null);
+      const docMountedRef = useRef(false);
+      const docQuietRef = useRef(false);
+      const docRef = useRef({ dirty: false, path: '', name: 'Untitled' });
+      docRef.current = { dirty: docDirty, path: docPath, name: docName };
+      const [camSettings, setCamSettings] = useState(() => {
+        const base = { zoomSpeed: 1, panSpeed: 1 };
+        try {
+          const saved = JSON.parse(localStorage.getItem('snappart.camera') || 'null');
+          if (saved) {
+            const z = Number(saved.zoomSpeed);
+            const pn = Number(saved.panSpeed);
+            if (z >= 0.2 && z <= 4) base.zoomSpeed = z;
+            if (pn >= 0.2 && pn <= 4) base.panSpeed = pn;
+          }
+        } catch (err) { /* keep defaults */ }
+        return base;
+      });
+      const [camPanelOpen, setCamPanelOpen] = useState(false);
+      useEffect(() => {
+        try { localStorage.setItem('snappart.camera', JSON.stringify(camSettings)); } catch (err) { /* storage full */ }
+      }, [camSettings]);
       const [activeTool, setActiveTool] = useState('select');
       const [contextMenu, setContextMenu] = useState(null);
 
       // Movable, Resizable & Edge-Auto-Sizing Tool Menus State
       const [inspectorLayout, setInspectorLayout] = useState({
         floating: false,
+        autoH: true,
         x: Math.max(20, window.innerWidth - 404),
         y: 76,
         w: 384,
         h: Math.max(360, window.innerHeight - 96)
       });
       const [stackPillPos, setStackPillPos] = useState({ x: 16, y: 112 });
+      // Which snap target the dragged panel is over: 'dock', 'ai', 'edge' or null.
+      const [dockHint, setDockHint] = useState(null);
       const [aiPanelPos, setAiPanelPos] = useState({
         x: Math.max(20, window.innerWidth - 740),
         y: 76,
         w: 320,
         h: 330
       });
+      const inspectorLayoutRef = useRef(null);
+      const ollamaOpenRef = useRef(false);
       const panelDragRef = useRef(null);
       const panelResizeRef = useRef(null);
 
@@ -339,6 +542,11 @@
       const clipboardRef = useRef([]);
 
       const [toastMsg, setToastMsg] = useState(null);
+      const [dropActive, setDropActive] = useState(false);
+      // 'ok', 'unavailable' (WebGL could not start) or 'lost' (the GPU reset the context).
+      const [glStatus, setGlStatus] = useState('ok');
+      // In the stacked dock: show both sections, or give one of them the whole column.
+      const [dockView, setDockView] = useState('both');
       const [snapHud, setSnapHud] = useState(null);
       const [showExportModal, setShowExportModal] = useState(false);
 
@@ -372,12 +580,29 @@
       });
 
       // Hole & Mount Tool
-      const [holeParams, setHoleParams] = useState({
+      const [holeParams, setHoleParams] = useState(() => ({
         type: 'through',
+        depth: 8,
         preset: 'M4',
-        diameter: 4.2,
-        offsetX: 0,
-        offsetZ: 0
+        fit: 'normal',
+        series: 'coarse',
+        shape: 'round',
+        sides: 6,
+        head: 'none',
+        nut: false,
+        nutShape: 'hex',
+        nutSide: 'exit',
+        nutRot: 0,
+        axis: 'normal',
+        partId: null,
+        origin: null,
+        faceNormal: [0, 1, 0],
+        ...fastenerDefaults('M4', 'normal', 'coarse'),
+      }));
+
+      // Outside threads on cylinders
+      const [threadParams, setThreadParams] = useState({
+        preset: 'M6', series: 'coarse', fit: 'normal', diameter: 6, pitch: null, length: 12, start: 'top', offset: 0,
       });
 
       // Indent / Pocket Dip Tool
@@ -388,9 +613,9 @@
         d: 22,
         depth: 4.0,
         edgeRadius: 2.0,
-        offsetX: 0,
-        offsetZ: 0,
-        offsetY: 0
+        partId: null,
+        origin: null,
+        faceNormal: [0, 1, 0]
       });
 
       // Round / Bevel Tool
@@ -408,6 +633,7 @@
 
       // Local Ollama AI Drawer State
       const [ollamaOpen, setOllamaOpen] = useState(false);
+      ollamaOpenRef.current = ollamaOpen;
       const [panelsStacked, setPanelsStacked] = useState(() => {
         try { return localStorage.getItem('snappart.panels') === 'stacked'; } catch (err) { return false; }
       });
@@ -420,6 +646,13 @@
         { role: 'assistant', text: 'Select any object and tell me what to change (e.g., "make it 90mm wide", "add a 30x20x4mm chamfered pocket indent", "hollow with 2.4mm walls", "round edges 3mm", or "add an M5 hole").' }
       ]);
       const [aiBusy, setAiBusy] = useState(false);
+      // How far a running AI request is: { startedAt, phase: 'waiting' | 'thinking' | 'writing', thinkingChars, contentChars }.
+      const [aiProgress, setAiProgress] = useState(null);
+      const [aiTick, setAiTick] = useState(0);
+      // One notice instead of the same failure over and over.
+      const [aiFailNotice, setAiFailNotice] = useState(null);
+      const aiFailRef = useRef({ message: '', count: 0 });
+      const aiRunRef = useRef(0);
       const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
       const [aiKey, setAiKey] = useState('');
       const [showAiKey, setShowAiKey] = useState(false);
@@ -439,11 +672,15 @@
       // Three.js Refs
       const mountRef = useRef(null);
       const fileInputRef = useRef(null);
+      const projectInputRef = useRef(null);
+      const closeGuardRef = useRef(null);
       const aiImageInputRef = useRef(null);
       const importBytesRef = useRef(async () => null);
+      const keyLightRef = useRef(null);
       const sceneRef = useRef(null);
       const cameraRef = useRef(null);
       const rendererRef = useRef(null);
+      const glLoseRef = useRef(null);
       const bedGroupRef = useRef(null);
       const partsGroupRef = useRef(null);
       const gizmoGroupRef = useRef(null);
@@ -455,14 +692,17 @@
         target: new THREE.Vector3(0, 14, 0),
         radius: 315,
         theta: Math.PI / 4,
-        phi: Math.PI / 3.15
+        phi: Math.PI / 3.15,
+        // Where wheel zoom and panning are heading. The camera glides toward these.
+        goalRadius: null,
+        goalTarget: null,
       });
 
       const stateRef = useRef({});
       const actionsRef = useRef({});
       stateRef.current = {
         theme, unit, bedKey, magnetSnap, safeMode, showGrid, gridSpacing, xrayMode,
-        stackMode, handPanMode, activeTool, parts, selectedIds,
+        stackMode, handPanMode, camSettings, threadParams, activeTool, parts, selectedIds,
         stretchParams, rotateParams, cutParams, holeParams, indentParams, bevelParams, hollowParams,
         addParams, showExportModal, aiSettingsOpen, shortcutsOpen, cheatOpen, aiSettings, aiKey, aiImage
       };
@@ -517,6 +757,38 @@
         return () => { live = false; };
       }, [aiSettings.providerId]);
 
+      // Any change to the plate marks the project as unsaved. Loading a project or starting a new one sets docQuietRef first,
+      // so that the very change that loaded it does not count.
+      useEffect(() => {
+        if (!docMountedRef.current) { docMountedRef.current = true; return; }
+        if (docQuietRef.current) { docQuietRef.current = false; return; }
+        setDocDirty(true);
+      }, [parts, bedKey]);
+
+      useEffect(() => {
+        if (!fileMenuOpen) return undefined;
+        const onEsc = (e) => { if (e.key === 'Escape') setFileMenuOpen(false); };
+        window.addEventListener('keydown', onEsc);
+        return () => window.removeEventListener('keydown', onEsc);
+      }, [fileMenuOpen]);
+
+      useEffect(() => {
+        document.title = (docDirty ? '\u2022 ' : '') + docName + ' \u2014 SnapPart 3D';
+      }, [docName, docDirty]);
+
+      useEffect(() => {
+        refreshRecent();
+        const desktop = window.SnapPartDesktop;
+        let live = true;
+        let off = null;
+        if (desktop && desktop.isTauri() && desktop.onCloseRequested) {
+          desktop.onCloseRequested((event) => (closeGuardRef.current ? closeGuardRef.current(event) : undefined)).then((unlisten) => {
+            if (live) off = unlisten; else if (unlisten) unlisten();
+          });
+        }
+        return () => { live = false; if (off) off(); };
+      }, []);
+
       useEffect(() => {
         document.documentElement.dataset.lastToast = toastMsg || '';
         document.documentElement.dataset.partCount = String(parts.length);
@@ -542,7 +814,6 @@
             actions.assignShortcut && actions.assignShortcut(captureRef.current, combo);
             return;
           }
-          if (typingTarget(e.target)) return;
           const combo = eventCombo(e);
           if (!combo) return;
           const map = shortcutMapRef.current || {};
@@ -552,6 +823,9 @@
             if ((map[action.id] || []).indexOf(combo) >= 0) actionId = action.id;
           });
           if (!actionId) return;
+          // New, Open and Save work from inside a number box too.
+          const fileAction = actionId === 'new' || actionId === 'open' || actionId === 'save' || actionId === 'saveAs';
+          if (typingTarget(e.target) && !fileAction) return;
           if (e.repeat && actionId !== 'undo' && actionId !== 'redo' && actionId.indexOf('nudge') !== 0) return;
           e.preventDefault();
           if (actions.runShortcut) actions.runShortcut(actionId, e);
@@ -570,39 +844,178 @@
         };
       }, []);
 
+      // Dropping a model file on the window imports it. The desktop window turns
+      // off Tauri's own file drop (dragDropEnabled is false), so without these
+      // handlers the webview would open the dropped file and replace the app.
+      useEffect(() => {
+        const hasFiles = (e) => {
+          const types = e.dataTransfer && e.dataTransfer.types;
+          if (!types) return false;
+          for (let i = 0; i < types.length; i++) {
+            if (types[i] === 'Files') return true;
+          }
+          return false;
+        };
+        let depth = 0;
+        const onDragEnter = (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          depth += 1;
+          setDropActive(true);
+        };
+        const onDragOver = (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        };
+        const onDragLeave = (e) => {
+          if (!hasFiles(e)) return;
+          depth = Math.max(0, depth - 1);
+          if (depth === 0) setDropActive(false);
+        };
+        const onDrop = async (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          depth = 0;
+          setDropActive(false);
+          // Read the list now: the browser empties it once this handler returns.
+          const files = Array.from(e.dataTransfer.files || []);
+          for (const file of files) {
+            try {
+              const bytes = new Uint8Array(await file.arrayBuffer());
+              await importBytesRef.current(file.name, bytes);
+            } catch (err) {
+              showToast('Could not read ' + file.name + '.');
+            }
+          }
+        };
+        window.addEventListener('dragenter', onDragEnter);
+        window.addEventListener('dragover', onDragOver);
+        window.addEventListener('dragleave', onDragLeave);
+        window.addEventListener('drop', onDrop);
+        return () => {
+          window.removeEventListener('dragenter', onDragEnter);
+          window.removeEventListener('dragover', onDragOver);
+          window.removeEventListener('dragleave', onDragLeave);
+          window.removeEventListener('drop', onDrop);
+        };
+      }, [showToast]);
+
       const primaryPart = parts.find(p => p.id === selectedIds[selectedIds.length - 1]) || null;
 
       // =========================================================================
       // MOVABLE, RESIZABLE & EDGE-AUTO-SIZING TOOL PANEL ENGINE
       // =========================================================================
 
+      inspectorLayoutRef.current = inspectorLayout;
+      const PANEL_TOUCH = { touchAction: 'none' };
+      const DRAG_THRESHOLD = 5;
+
+      // Keep the pointer stream on the grabbed element, so a drag that leaves the
+      // window, or a touch that the system takes over, still ends cleanly.
+      const capturePointer = (e) => {
+        try {
+          if (e.currentTarget && e.currentTarget.setPointerCapture && e.pointerId != null) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }
+        } catch (err) { /* synthetic events have no active pointer */ }
+      };
+
+      // The real on-screen box of a panel. The stored x, y and width of a docked
+      // panel are stale (it sits in the layout, not at those numbers), so drags and
+      // undocking start from where the panel actually is.
+      const panelRect = (key) => {
+        const id = key === 'inspector' ? 'dock' : key === 'aiPanel' ? 'ai-floating' : null;
+        const node = id ? document.querySelector('[data-testid="' + id + '"]') : null;
+        return node ? node.getBoundingClientRect() : null;
+      };
+
+      // Lowest y a floating panel may reach: just above the history bar at the bottom of the window.
+      const bottomLimit = () => {
+        const bar = document.querySelector('[data-testid="timeline"]');
+        const top = bar ? bar.getBoundingClientRect().top : window.innerHeight - 64;
+        return Math.round(top - 8);
+      };
+
       const startPanelDrag = (e, targetKey, currentX, currentY, widthPx = 360) => {
+        if (e.button != null && e.button > 0) return;
         if (e.target.closest('button') || e.target.closest('input') || e.target.closest('select')) return;
         e.preventDefault();
         e.stopPropagation();
+        capturePointer(e);
+        const rect = panelRect(targetKey);
         panelDragRef.current = {
           targetKey,
           startMouseX: e.clientX,
           startMouseY: e.clientY,
-          origX: currentX,
-          origY: currentY,
-          widthPx
+          origX: rect ? rect.left : currentX,
+          origY: rect ? rect.top : currentY,
+          origW: rect ? rect.width : widthPx,
+          origH: rect ? rect.height : 0,
+          widthPx: rect ? rect.width : widthPx,
+          moved: false
         };
       };
 
+      // Grab bars on all four edges and four corners of a floating panel.
+      const resizeHandles = (key, layout, tone) => {
+        const hover = tone === 'purple' ? 'hover:bg-purple-400/50' : 'hover:bg-sky-400/50';
+        const bars = [
+          ['n', 'left-3 right-3 top-0 h-1.5 cursor-ns-resize', 'Drag top edge'],
+          ['s', 'left-3 right-3 bottom-0 h-1.5 cursor-ns-resize', 'Drag bottom edge'],
+          ['w', 'left-0 top-3 bottom-3 w-1.5 cursor-ew-resize', 'Drag left edge'],
+          ['e', 'right-0 top-3 bottom-3 w-1.5 cursor-ew-resize', 'Drag right edge'],
+        ];
+        const corners = [
+          ['nw', 'left-0 top-0 cursor-nwse-resize'],
+          ['ne', 'right-0 top-0 cursor-nesw-resize'],
+          ['sw', 'left-0 bottom-0 cursor-nesw-resize'],
+          ['se', 'right-0 bottom-0 cursor-nwse-resize'],
+        ];
+        return (
+          <>
+            {bars.map(([dir, cls, title]) => (
+              <div key={dir} data-testid={'resize-' + key + '-' + dir} onPointerDown={(e) => startPanelResize(e, key, dir, layout)} style={PANEL_TOUCH}
+                title={title + ' to resize'} className={`absolute ${cls} ${hover} transition z-40`} />
+            ))}
+            {corners.map(([dir, cls]) => (
+              <div key={dir} data-testid={'resize-' + key + '-' + dir} onPointerDown={(e) => startPanelResize(e, key, dir, layout)} style={PANEL_TOUCH}
+                title="Drag corner to resize" className={`absolute ${cls} w-3.5 h-3.5 ${hover} transition z-40`} />
+            ))}
+          </>
+        );
+      };
+
       const startPanelResize = (e, targetKey, direction, currentLayout) => {
+        if (e.button != null && e.button > 0) return;
         e.preventDefault();
         e.stopPropagation();
+        capturePointer(e);
+        const rect = panelRect(targetKey);
         panelResizeRef.current = {
           targetKey,
           direction,
           startMouseX: e.clientX,
           startMouseY: e.clientY,
-          origX: currentLayout.x,
-          origY: currentLayout.y,
-          origW: currentLayout.w,
-          origH: currentLayout.h
+          origX: rect ? rect.left : currentLayout.x,
+          origY: rect ? rect.top : currentLayout.y,
+          origW: rect ? rect.width : currentLayout.w,
+          origH: rect ? rect.height : currentLayout.h
         };
+      };
+
+      // Double-clicking the header floats or docks the panel. Floating starts from
+      // where the panel is now and is sized to stay inside the window.
+      const toggleDockFloat = () => {
+        setInspectorLayout(prev => {
+          if (prev.floating) return { ...prev, floating: false };
+          const rect = panelRect('inspector');
+          const y = Math.max(66, Math.min(rect ? rect.top : prev.y, bottomLimit() - 220));
+          const w = Math.min(rect ? rect.width : prev.w, window.innerWidth - 16);
+          const x = Math.max(8, Math.min(window.innerWidth - w - 8, rect ? rect.left : prev.x));
+          // Floats at the size of its contents, never taller than the room above the history bar.
+          return { ...prev, floating: true, autoH: true, x: Math.round(x), y: Math.round(y), w: Math.round(w) };
+        });
       };
 
       useEffect(() => {
@@ -612,44 +1025,30 @@
             const dx = e.clientX - res.startMouseX;
             const dy = e.clientY - res.startMouseY;
             const minW = 280;
-            const maxW = Math.min(680, window.innerWidth - 40);
-            const minH = 220;
-            const maxH = window.innerHeight - 84;
-
-            let nextW = res.origW;
-            let nextH = res.origH;
-            let nextX = res.origX;
-
-            if (res.direction.includes('e')) {
-              nextW = Math.max(minW, Math.min(maxW, res.origW + dx));
+            const minH = 160;
+            const docked = res.targetKey === 'inspector' && !inspectorLayoutRef.current.floating;
+            if (docked) {
+              const maxW = Math.min(680, window.innerWidth - 40);
+              const w = res.direction.includes('w') ? res.origW - dx : res.origW + dx;
+              setInspectorLayout(prev => ({ ...prev, w: Math.round(Math.max(minW, Math.min(maxW, w))) }));
+              return;
             }
-            if (res.direction.includes('w')) {
-              const proposedW = Math.max(minW, Math.min(maxW, res.origW - dx));
-              nextX = Math.max(8, res.origX + (res.origW - proposedW));
-              nextW = proposedW;
-            }
-            if (res.direction.includes('s')) {
-              nextH = Math.max(minH, Math.min(maxH, res.origH + dy));
-            }
-
-            if (res.direction.includes('s') && res.origY + nextH > window.innerHeight - 28) {
-              nextH = window.innerHeight - res.origY - 12;
-            }
-
+            // Any edge or corner: the edge that is not being dragged stays where it is.
+            const dir = res.direction;
+            let left = res.origX;
+            let right = res.origX + res.origW;
+            let top = res.origY;
+            let bottom = res.origY + res.origH;
+            if (dir.includes('e')) right = Math.max(left + minW, Math.min(window.innerWidth - 8, right + dx));
+            if (dir.includes('w')) left = Math.max(8, Math.min(right - minW, left + dx));
+            if (dir.includes('s')) bottom = Math.max(top + minH, Math.min(bottomLimit(), bottom + dy));
+            if (dir.includes('n')) top = Math.max(66, Math.min(bottom - minH, top + dy));
+            const heightChanged = dir.includes('n') || dir.includes('s');
+            const next = { x: Math.round(left), y: Math.round(top), w: Math.round(right - left), h: Math.round(bottom - top) };
             if (res.targetKey === 'inspector') {
-              setInspectorLayout(prev => ({
-                ...prev,
-                w: Math.round(nextW),
-                h: Math.round(nextH),
-                x: prev.floating ? Math.round(nextX) : prev.x
-              }));
+              setInspectorLayout(prev => ({ ...prev, ...next, autoH: heightChanged ? false : prev.autoH }));
             } else if (res.targetKey === 'aiPanel') {
-              setAiPanelPos(prev => ({
-                ...prev,
-                w: Math.round(nextW),
-                h: Math.round(nextH),
-                x: Math.round(nextX)
-              }));
+              setAiPanelPos(prev => ({ ...prev, ...next }));
             }
             return;
           }
@@ -658,98 +1057,117 @@
           if (!drag) return;
           const dx = e.clientX - drag.startMouseX;
           const dy = e.clientY - drag.startMouseY;
+          // A click on the header must not undock or move the panel.
+          if (!drag.moved) {
+            if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+            drag.moved = true;
+          }
           const maxW = window.innerWidth - Math.min(drag.widthPx, 240);
-          const maxH = window.innerHeight - 100;
+          const maxH = bottomLimit() - 80;
           const nextX = Math.max(8, Math.min(maxW, drag.origX + dx));
           const nextY = Math.max(66, Math.min(maxH, drag.origY + dy));
 
+          // Light up the thing the panel would snap onto if let go here.
+          const over = (id, pad) => {
+            const node = document.querySelector('[data-testid="' + id + '"]');
+            if (!node) return false;
+            const b = node.getBoundingClientRect();
+            return e.clientX >= b.left - pad && e.clientX <= b.right + pad && e.clientY >= b.top - pad && e.clientY <= b.bottom + pad;
+          };
+          let hint = null;
+          if (drag.targetKey === 'aiPanel' && over('dock', 24)) hint = 'dock';
+          else if (drag.targetKey === 'inspector' && over('ai-floating', 24)) hint = 'ai';
+          else if (drag.targetKey !== 'stackPill' && (e.clientX >= window.innerWidth - 28 || e.clientX <= 24)) hint = 'edge';
+          setDockHint(prev => (prev === hint ? prev : hint));
+
           if (drag.targetKey === 'inspector') {
             setInspectorLayout(prev => {
-              const autoH = nextY <= 84
-                ? Math.max(320, window.innerHeight - nextY - 16)
-                : Math.min(prev.h, window.innerHeight - nextY - 12);
-              return { ...prev, floating: true, x: nextX, y: nextY, h: autoH };
+              const baseW = prev.floating ? prev.w : Math.min(drag.origW || prev.w, window.innerWidth - 16);
+              const room = Math.max(160, bottomLimit() - nextY);
+              return { ...prev, floating: true, autoH: prev.floating ? prev.autoH : true, x: nextX, y: nextY, w: Math.round(baseW), h: Math.min(prev.floating ? prev.h : (drag.origH || prev.h), room) };
             });
           } else if (drag.targetKey === 'stackPill') {
             setStackPillPos({ x: nextX, y: nextY });
           } else if (drag.targetKey === 'aiPanel') {
-            setAiPanelPos(prev => {
-              const autoH = Math.min(prev.h, window.innerHeight - nextY - 12);
-              return { ...prev, x: nextX, y: nextY, h: Math.max(240, autoH) };
-            });
+            setAiPanelPos(prev => ({ ...prev, x: nextX, y: nextY, h: Math.max(200, Math.min(prev.h, bottomLimit() - nextY)) }));
           }
         };
 
         const onUp = (e) => {
           panelResizeRef.current = null;
           const drag = panelDragRef.current;
+          setDockHint(null);
           if (!drag) return;
+          // A cancelled pointer (touch taken over, window lost focus) just stops. A
+          // click that never moved past the threshold must not dock or snap either.
+          if (e && (e.type === 'pointercancel' || e.type === 'blur' || e.type === 'lostpointercapture') || !drag.moved) {
+            panelDragRef.current = null;
+            return;
+          }
+          const over = (id, pad) => {
+            const node = document.querySelector('[data-testid="' + id + '"]');
+            if (!node || !e) return false;
+            const b = node.getBoundingClientRect();
+            return e.clientX >= b.left - pad && e.clientX <= b.right + pad && e.clientY >= b.top - pad && e.clientY <= b.bottom + pad;
+          };
 
           if (drag.targetKey === 'inspector') {
+            // Let go over the floating AI panel and the two stack together.
+            if (over('ai-floating', 24) && ollamaOpenRef.current) setPanelsStacked(true);
             setInspectorLayout(prev => {
               if (prev.floating && prev.x + prev.w >= window.innerWidth - 32) {
-                return {
-                  ...prev,
-                  floating: false,
-                  w: Math.min(440, Math.max(320, prev.w)),
-                  h: window.innerHeight - 64
-                };
+                return { ...prev, floating: false, w: Math.min(440, Math.max(320, prev.w)) };
               }
               if (prev.floating && prev.x <= 24) {
-                return {
-                  ...prev,
-                  floating: true,
-                  x: 12,
-                  y: 76,
-                  h: window.innerHeight - 92
-                };
+                const y = 76;
+                return { ...prev, floating: true, autoH: false, x: 12, y, h: Math.max(220, bottomLimit() - y) };
               }
               return prev;
             });
           } else if (drag.targetKey === 'aiPanel') {
-            const dock = document.querySelector('[data-testid="dock"]');
-            const box = dock && dock.getBoundingClientRect();
-            const overDock = !!(box && e && e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom);
-            if (overDock) setPanelsStacked(true);
+            // Anywhere over the dock, with a margin, snaps AI Help into it.
+            if (over('dock', 24)) setPanelsStacked(true);
             setAiPanelPos(prev => {
               let snappedX = prev.x;
-              let snappedW = prev.w;
               let snappedH = prev.h;
               if (prev.x + prev.w >= window.innerWidth - 28) {
-                snappedX = Math.max(12, window.innerWidth - snappedW - 12);
+                snappedX = Math.max(12, window.innerWidth - prev.w - 12);
               } else if (prev.x <= 24) {
                 snappedX = 12;
               }
-              if (prev.y + prev.h >= window.innerHeight - 28) {
-                snappedH = Math.max(240, window.innerHeight - prev.y - 12);
+              if (prev.y + prev.h >= bottomLimit() - 28) {
+                snappedH = Math.max(240, bottomLimit() - prev.y);
               }
-              return { ...prev, x: snappedX, w: snappedW, h: snappedH };
+              return { ...prev, x: snappedX, h: snappedH };
             });
           }
           panelDragRef.current = null;
         };
 
+        // Keep a floating panel fully inside the window after the window changes size.
+        const fitPanel = (prev) => {
+          const w = Math.min(prev.w, Math.max(200, window.innerWidth - 16));
+          const x = Math.max(8, Math.min(window.innerWidth - w - 8, prev.x));
+          const y = Math.max(66, Math.min(Math.max(66, window.innerHeight - 160), prev.y));
+          const room = Math.max(160, bottomLimit() - y);
+          const h = Math.min(prev.h, room);
+          return { ...prev, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+        };
         const onWindowResize = () => {
-          setInspectorLayout(prev => ({
-            ...prev,
-            x: prev.floating ? Math.max(8, Math.min(window.innerWidth - prev.w - 8, prev.x)) : prev.x,
-            y: prev.floating ? Math.max(66, Math.min(window.innerHeight - 160, prev.y)) : prev.y,
-            h: prev.floating ? Math.min(prev.h, window.innerHeight - prev.y - 12) : window.innerHeight - 64
-          }));
-          setAiPanelPos(prev => ({
-            ...prev,
-            x: Math.max(8, Math.min(window.innerWidth - prev.w - 8, prev.x)),
-            y: Math.max(66, Math.min(window.innerHeight - 160, prev.y)),
-            h: Math.min(prev.h, window.innerHeight - prev.y - 12)
-          }));
+          setInspectorLayout(prev => (prev.floating ? fitPanel(prev) : prev));
+          setAiPanelPos(prev => fitPanel(prev));
         };
 
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+        window.addEventListener('blur', onUp);
         window.addEventListener('resize', onWindowResize);
         return () => {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          window.removeEventListener('blur', onUp);
           window.removeEventListener('resize', onWindowResize);
         };
       }, []);
@@ -757,10 +1175,11 @@
       const resetAllPanelPositions = () => {
         setInspectorLayout({
           floating: false,
+          autoH: true,
           x: Math.max(20, window.innerWidth - 404),
           y: 76,
           w: 384,
-          h: Math.max(360, window.innerHeight - 96)
+          h: Math.max(240, bottomLimit() - 76)
         });
         setStackPillPos({ x: 16, y: 112 });
         setAiPanelPos({
@@ -930,20 +1349,160 @@
       // THREE.JS INITIALIZATION & LAPTOP TRACKPAD GESTURES
       // =========================================================================
 
+      // Smooth zoom and pan. Input moves the goal; every frame the camera closes part of the gap.
+      const camBasis = (c) => {
+        const forward = new THREE.Vector3(
+          -Math.sin(c.phi) * Math.sin(c.theta),
+          -Math.cos(c.phi),
+          -Math.sin(c.phi) * Math.cos(c.theta)
+        );
+        const right = new THREE.Vector3(Math.cos(c.theta), 0, -Math.sin(c.theta));
+        const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+        return { forward, right, up };
+      };
+      const camGoal = () => {
+        const c = camStateRef.current;
+        if (c.goalRadius == null) c.goalRadius = c.radius;
+        if (!c.goalTarget) c.goalTarget = c.target.clone();
+        return c;
+      };
+      const clearCamGoal = () => {
+        const c = camStateRef.current;
+        c.goalRadius = null;
+        c.goalTarget = null;
+      };
+      // Point under a screen position, on the plane through the goal target that faces the camera.
+      const pointUnderCursor = (clientX, clientY, c) => {
+        const cam = cameraRef.current;
+        const dom = mountRef.current;
+        if (!cam || !dom) return null;
+        const rect = dom.getBoundingClientRect();
+        const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+        const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1;
+        const basis = camBasis(c);
+        const goalTarget = c.goalTarget || c.target;
+        const goalRadius = c.goalRadius == null ? c.radius : c.goalRadius;
+        const eye = goalTarget.clone().addScaledVector(basis.forward, -goalRadius);
+        const halfH = Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2);
+        const dir = basis.forward.clone()
+          .addScaledVector(basis.right, ndcX * halfH * cam.aspect)
+          .addScaledVector(basis.up, ndcY * halfH)
+          .normalize();
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(basis.forward.clone().negate(), goalTarget);
+        const hit = new THREE.Vector3();
+        return new THREE.Ray(eye, dir).intersectPlane(plane, hit) ? hit : null;
+      };
+      // Scale the view about the point under the cursor so that point stays where it is on screen.
+      const zoomBy = (factor, clientX, clientY) => {
+        const c = camGoal();
+        const nextRadius = Math.max(20, Math.min(1800, c.goalRadius * factor));
+        const real = nextRadius / c.goalRadius;
+        const point = pointUnderCursor(clientX, clientY, c);
+        if (point) {
+          const offset = c.goalTarget.clone().sub(point);
+          c.goalTarget.copy(point).addScaledVector(offset, real);
+        }
+        c.goalRadius = nextRadius;
+      };
+      const panBy = (dxPx, dyPx) => {
+        const c = camGoal();
+        const cam = cameraRef.current;
+        const dom = mountRef.current;
+        if (!cam || !dom) return;
+        const basis = camBasis(c);
+        const perPixel = (2 * c.goalRadius * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2)) / Math.max(200, dom.clientHeight);
+        const speed = stateRef.current.camSettings ? stateRef.current.camSettings.panSpeed : 1;
+        c.goalTarget.addScaledVector(basis.right, -dxPx * perPixel * speed);
+        c.goalTarget.addScaledVector(basis.up, dyPx * perPixel * speed);
+      };
+      let lastCamStep = 0;
+      const stepCamera = () => {
+        const c = camStateRef.current;
+        if (c.goalRadius == null && !c.goalTarget) { lastCamStep = 0; return; }
+        const now = performance.now();
+        const dt = lastCamStep ? Math.min(0.1, (now - lastCamStep) / 1000) : 1 / 60;
+        lastCamStep = now;
+        const k = 1 - Math.exp(-dt / 0.075);
+        let moving = false;
+        if (c.goalRadius != null) {
+          const gap = c.goalRadius - c.radius;
+          if (Math.abs(gap) < 0.05) { c.radius = c.goalRadius; c.goalRadius = null; } else { c.radius += gap * k; moving = true; }
+        }
+        if (c.goalTarget) {
+          const gap = c.goalTarget.clone().sub(c.target);
+          if (gap.length() < 0.02) { c.target.copy(c.goalTarget); c.goalTarget = null; } else { c.target.addScaledVector(gap, k); moving = true; }
+        }
+        updateCamera();
+        if (!moving) lastCamStep = 0;
+      };
+
+      // XYZ orientation indicator: a small overlay that follows the camera.
+      const AXIS_DEFS = [
+        { id: 'x', sign: 1, v: [1, 0, 0], color: '#ef4444', label: 'X', theta: Math.PI / 2, phi: Math.PI / 2 },
+        { id: '-x', sign: -1, v: [-1, 0, 0], color: '#ef4444', label: '-X', theta: -Math.PI / 2, phi: Math.PI / 2 },
+        { id: 'y', sign: 1, v: [0, 1, 0], color: '#22c55e', label: 'Y', theta: null, phi: 0.05 },
+        { id: '-y', sign: -1, v: [0, -1, 0], color: '#22c55e', label: '-Y', theta: null, phi: Math.PI - 0.05 },
+        { id: 'z', sign: 1, v: [0, 0, 1], color: '#3b82f6', label: 'Z', theta: 0, phi: Math.PI / 2 },
+        { id: '-z', sign: -1, v: [0, 0, -1], color: '#3b82f6', label: '-Z', theta: Math.PI, phi: Math.PI / 2 },
+      ];
+      const axisGizmoRef = useRef({});
+      const updateAxisGizmo = (cam) => {
+        const els = axisGizmoRef.current;
+        if (!cam || !els) return;
+        const e = cam.matrixWorld.elements;
+        AXIS_DEFS.forEach((def) => {
+          const el = els[def.id];
+          if (!el) return;
+          const v = def.v;
+          const sx = v[0] * e[0] + v[1] * e[1] + v[2] * e[2];
+          const sy = -(v[0] * e[4] + v[1] * e[5] + v[2] * e[6]);
+          const depth = v[0] * e[8] + v[1] * e[9] + v[2] * e[10];
+          const x = 50 + sx * 30;
+          const y = 50 + sy * 30;
+          el.line.setAttribute('x2', x.toFixed(1));
+          el.line.setAttribute('y2', y.toFixed(1));
+          el.dot.setAttribute('transform', 'translate(' + x.toFixed(1) + ' ' + y.toFixed(1) + ')');
+          el.dot.setAttribute('opacity', depth >= -0.05 ? '1' : '0.55');
+          el.dot.dataset.sx = x.toFixed(1);
+          el.dot.dataset.sy = y.toFixed(1);
+          el.dot.dataset.depth = depth.toFixed(3);
+        });
+      };
+      const snapViewToAxis = (def) => {
+        const c = camStateRef.current;
+        if (def.theta != null) c.theta = def.theta;
+        c.phi = def.phi;
+        updateCamera();
+      };
+
       const updateCamera = useCallback(() => {
         const cam = cameraRef.current;
         if (!cam) return;
         const c = camStateRef.current;
-        c.phi = Math.max(0.1, Math.min(Math.PI / 2 - 0.03, c.phi));
+        // Full orbit: from straight above to straight below the plate.
+        c.phi = Math.max(0.05, Math.min(Math.PI - 0.05, c.phi));
         c.radius = Math.max(20, Math.min(1800, c.radius));
         cam.position.x = c.target.x + c.radius * Math.sin(c.phi) * Math.sin(c.theta);
         cam.position.y = c.target.y + c.radius * Math.cos(c.phi);
         cam.position.z = c.target.z + c.radius * Math.sin(c.phi) * Math.cos(c.theta);
         cam.lookAt(c.target);
+        // Seen from underneath, the plate turns see-through so the bottom of a part
+        // can be inspected.
+        const bedNode = bedGroupRef.current;
+        if (bedNode) {
+          const under = cam.position.y < 0;
+          bedNode.children.forEach((node) => {
+            if (!node.userData || !node.userData.isBed || !node.material) return;
+            node.material.transparent = under;
+            node.material.opacity = under ? 0.16 : 1;
+            node.material.depthWrite = !under;
+          });
+        }
       }, []);
 
       const setCameraPreset = (preset) => {
         const c = camStateRef.current;
+        clearCamGoal();
         c.target.set(0, 14, 0);
         if (preset === 'front') { c.theta = 0; c.phi = Math.PI / 2 - 0.05; c.radius = 300; }
         else if (preset === 'top') { c.theta = 0; c.phi = 0.12; c.radius = 335; }
@@ -964,12 +1523,28 @@
         const startH = container.clientHeight || 600;
         const camera = new THREE.PerspectiveCamera(42, startW / startH, 0.5, 5000);
         let renderer;
+        const failGl = (err) => {
+          const detail = err && err.message ? String(err.message) : 'WebGL could not start';
+          setGlStatus('unavailable');
+          if (window.SnapPartBoot && window.SnapPartBoot.report) window.SnapPartBoot.report('error', 'webgl unavailable: ' + detail);
+        };
         try {
           renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
         } catch (err) {
+          // Retry once without antialiasing and the GPU preference, which is enough
+          // to start on some remote desktops and older drivers.
+          try {
+            renderer = new THREE.WebGLRenderer({ antialias: false });
+          } catch (second) {
+            failGl(second);
+            return;
+          }
+        }
+        if (!renderer.getContext()) {
+          failGl(null);
           return;
         }
-        if (!renderer.getContext()) return;
+        setGlStatus('ok');
         renderer.setSize(startW, startH);
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         renderer.shadowMap.enabled = true;
@@ -982,6 +1557,8 @@
         keyLight.castShadow = true;
         keyLight.shadow.mapSize.width = 2048;
         keyLight.shadow.mapSize.height = 2048;
+        fitShadowToBed(keyLight, PRINTER_BEDS[bedKey] || PRINTER_BEDS.std);
+        keyLightRef.current = keyLight;
         scene.add(keyLight);
 
         const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.35);
@@ -1005,29 +1582,51 @@
         updateCamera();
 
         let animId;
+        let contextLost = false;
         const animate = () => {
           animId = requestAnimationFrame(animate);
-          renderer.render(scene, camera);
+          if (!contextLost) renderer.render(scene, camera);
+          stepCamera();
+          updateAxisGizmo(camera);
         };
         animate();
+        const onContextLost = (event) => {
+          // Without preventDefault the browser never restores the context.
+          event.preventDefault();
+          contextLost = true;
+          setGlStatus('lost');
+          if (window.SnapPartBoot && window.SnapPartBoot.report) window.SnapPartBoot.report('error', 'webgl context lost');
+        };
+        const onContextRestored = () => {
+          contextLost = false;
+          setGlStatus('ok');
+        };
+        glLoseRef.current = renderer.getContext().getExtension('WEBGL_lose_context');
+        renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
+        renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
 
         renderer.domElement.style.width = '100%';
         renderer.domElement.style.height = '100%';
         let resizeFrame = 0;
         let lastResizeW = 0;
         let lastResizeH = 0;
+        let lastRatio = 0;
         const handleResize = () => {
           if (resizeFrame) cancelAnimationFrame(resizeFrame);
           resizeFrame = requestAnimationFrame(() => {
             resizeFrame = 0;
             const width = container.clientWidth;
             const height = container.clientHeight;
-            if (!width || !height || (width === lastResizeW && height === lastResizeH)) return;
+            const ratio = Math.min(window.devicePixelRatio || 1, 2);
+            // Moving the window to a screen with a different scale changes the pixel
+            // ratio but not the size, so the ratio is part of the dedupe.
+            if (!width || !height || (width === lastResizeW && height === lastResizeH && ratio === lastRatio)) return;
             lastResizeW = width;
             lastResizeH = height;
+            lastRatio = ratio;
             camera.aspect = width / height;
             camera.updateProjectionMatrix();
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+            renderer.setPixelRatio(ratio);
             renderer.setSize(width, height, false);
           });
         };
@@ -1035,9 +1634,26 @@
         window.addEventListener('resize', handleResize);
         const resizeObserver = new ResizeObserver(handleResize);
         resizeObserver.observe(container);
+        // A resolution media query fires when the pixel ratio changes, for example
+        // when the window moves to another monitor or the display scale is changed.
+        let ratioQuery = null;
+        const watchRatio = () => {
+          if (ratioQuery) ratioQuery.removeEventListener('change', onRatioChange);
+          ratioQuery = window.matchMedia ? window.matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)') : null;
+          if (ratioQuery) ratioQuery.addEventListener('change', onRatioChange);
+        };
+        const onRatioChange = () => {
+          handleResize();
+          watchRatio();
+        };
+        watchRatio();
 
         return () => {
           cancelAnimationFrame(animId);
+          keyLightRef.current = null;
+          renderer.domElement.removeEventListener('webglcontextlost', onContextLost, false);
+          renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored, false);
+          if (ratioQuery) ratioQuery.removeEventListener('change', onRatioChange);
           window.removeEventListener('resize', handleResize);
           resizeObserver.disconnect();
           scene.traverse((node) => {
@@ -1070,6 +1686,7 @@
         }
 
         const bed = PRINTER_BEDS[bedKey];
+        if (keyLightRef.current) fitShadowToBed(keyLightRef.current, bed);
         const tCfg = APP_THEMES[theme] || APP_THEMES.slate;
         const plate = new THREE.Mesh(
           new THREE.BoxGeometry(bed.w, 3, bed.d),
@@ -1079,6 +1696,7 @@
         plate.receiveShadow = true;
         plate.userData.isBed = true;
         bedGroup.add(plate);
+        updateCamera();
 
         if (showGrid) {
           const divisions = Math.max(4, Math.round(bed.w / gridSpacing));
@@ -1099,7 +1717,7 @@
           new THREE.BufferGeometry().setFromPoints(borderPts),
           new THREE.LineBasicMaterial({ color: tCfg.border })
         ));
-      }, [bedKey, showGrid, gridSpacing, theme]);
+      }, [bedKey, showGrid, gridSpacing, theme, updateCamera]);
 
       // =========================================================================
       // BUILD 3D MESHES & DIRECT SLIDE GIZMOS
@@ -1242,7 +1860,7 @@
         }
         gizmoHandlesRef.current = [];
 
-        parts.forEach(part => {
+        parts.forEach((part, partOrder) => {
           const group = new THREE.Group();
           group.userData.partId = part.id;
           const isSelected = selectedIds.includes(part.id);
@@ -1254,6 +1872,12 @@
             transparent: xrayMode,
             opacity: xrayMode ? 0.36 : 1.0,
             depthWrite: !xrayMode,
+            // Parts that share a face (stacked, or deliberately overlapped) would
+            // fight over it frame to frame. A tiny depth nudge per part makes the
+            // later part win every time, so the face is steady instead of striped.
+            polygonOffset: true,
+            polygonOffsetFactor: 0,
+            polygonOffsetUnits: -(partOrder + 1),
             emissive: isSelected ? new THREE.Color(0x0c4a6e) : new THREE.Color(0x000000),
             emissiveIntensity: isSelected ? 0.55 : 0
           });
@@ -1382,11 +2006,11 @@
           }
 
           if (!usedSolid) (part.indents || []).forEach(ind => {
-            group.add(buildIndentPocketVisual(ind, part, false));
+            if (!ind.origin) group.add(buildIndentPocketVisual(ind, part, false));
           });
 
           if (!usedSolid) part.features.forEach(feat => {
-            const diam = feat.diameter || HOLE_PRESET_DIAMS[feat.preset] || 4.2;
+            const diam = feat.diameter || 4.2;
             const cx = Math.max(-part.w / 2 + diam / 2 + 1, Math.min(part.w / 2 - diam / 2 - 1, feat.offsetX || 0));
             const cz = Math.max(-part.d / 2 + diam / 2 + 1, Math.min(part.d / 2 - diam / 2 - 1, feat.offsetZ || 0));
 
@@ -1619,87 +2243,52 @@
           }
         }
 
-        // 3. HOLE & MOUNT TOOL
+        // 3. HOLE & MOUNT TOOL: live preview of the whole hole, drag the amber ball over the part to move it
         if (activeTool === 'hole') {
-          const diam = holeParams.diameter;
-          const hx = target.x + Math.max(-target.w / 2 + diam / 2 + 1, Math.min(target.w / 2 - diam / 2 - 1, holeParams.offsetX));
-          const hz = target.z + Math.max(-target.d / 2 + diam / 2 + 1, Math.min(target.d / 2 - diam / 2 - 1, holeParams.offsetZ));
-
-          const cyl = new THREE.Mesh(
-            new THREE.CylinderGeometry(diam / 2, diam / 2, target.h + 6, 28),
-            new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.72 })
-          );
-          cyl.position.set(hx, centerY + 2, hz);
-          cyl.userData = { handleType: 'holeMove' };
-          gizmoGroup.add(cyl);
-          gizmoHandlesRef.current.push(cyl);
-
-          const sizeRing = new THREE.Mesh(
-            new THREE.TorusGeometry(diam / 2 + 1.8, 0.9, 12, 32),
-            new THREE.MeshBasicMaterial({ color: 0xfda4af })
-          );
-          sizeRing.rotation.x = Math.PI / 2;
-          sizeRing.position.set(hx, baseY + target.h + 1.2, hz);
-          sizeRing.userData = { handleType: 'holeResize' };
-          gizmoGroup.add(sizeRing);
-          gizmoHandlesRef.current.push(sizeRing);
+          const hp = holeParams.partId === target.id && holeParams.origin ? holeParams : { ...holeParams, origin: [0, target.h, 0], faceNormal: [0, 1, 0] };
+          const dir = holeDirectionOf(hp, target);
+          let line = null;
+          try { line = window.SnapPartMesh.holeLine(target, hp.origin, dir); } catch (err) { line = null; }
+          const built = buildHolePreview(hp, target, hp.origin, dir, line);
+          gizmoGroup.add(built.group);
+          built.handles.forEach((h) => gizmoHandlesRef.current.push(h));
         }
 
-        // 3B. INDENT / POCKET DIP TOOL: Live Pocket Preview + Widen, Lengthen & Deepen Handles
+        // 3A. OUTSIDE THREAD TOOL: the real thread shape, shown before it is applied
+        if (activeTool === 'thread' && (target.shape === 'cylinder' || target.shape === 'tube')) {
+          const dims = threadDims(threadParams, target);
+          const preview = buildThreadPreview(target, {
+            major: dims.ext.major, minor: dims.ext.minor, pitch: dims.ext.pitch, length: dims.length, start: threadParams.start, offset: dims.offset,
+          });
+          gizmoGroup.add(preview.group);
+        }
+
+        // 3B. INDENT / POCKET DIP TOOL: live pocket preview on whichever face was picked, with widen, lengthen, deepen and move handles
         if (activeTool === 'indent') {
-          const previewGroup = buildIndentPocketVisual(indentParams, target, true);
-          previewGroup.position.x += target.x;
-          previewGroup.position.y = baseY;
-          previewGroup.position.z += target.z;
-          gizmoGroup.add(previewGroup);
-
-          const iw = Math.min(target.w - 3, Math.max(4, indentParams.w));
-          const id = Math.min(target.d - 3, Math.max(4, indentParams.d));
-          const depth = Math.min(target.h - 1.2, Math.max(0.8, indentParams.depth));
-          const cx = target.x + Math.max(-target.w / 2 + iw / 2 + 1, Math.min(target.w / 2 - iw / 2 - 1, indentParams.offsetX));
-          const cz = target.z + Math.max(-target.d / 2 + id / 2 + 1, Math.min(target.d / 2 - id / 2 - 1, indentParams.offsetZ));
-          const yTop = baseY + target.h;
-
-          // Center Move Handle
-          const centerKnob = new THREE.Mesh(
-            new THREE.SphereGeometry(3.4, 16, 16),
-            new THREE.MeshBasicMaterial({ color: 0xf97316 })
-          );
-          centerKnob.position.set(cx, yTop - depth + 1.5, cz);
-          centerKnob.userData = { handleType: 'indentMove' };
-          gizmoGroup.add(centerKnob);
-          gizmoHandlesRef.current.push(centerKnob);
-
-          // Widen (X) Handle on Right Rim
-          const widenKnob = new THREE.Mesh(
-            new THREE.BoxGeometry(3.2, 3.2, 6.5),
-            new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
-          );
-          widenKnob.position.set(cx + iw / 2, yTop + 1.2, cz);
-          widenKnob.userData = { handleType: 'indentWiden' };
-          gizmoGroup.add(widenKnob);
-          gizmoHandlesRef.current.push(widenKnob);
-
-          // Lengthen (Z) Handle on Front Rim
-          const lengthKnob = new THREE.Mesh(
-            new THREE.BoxGeometry(6.5, 3.2, 3.2),
-            new THREE.MeshBasicMaterial({ color: 0xfbbf24 })
-          );
-          lengthKnob.position.set(cx, yTop + 1.2, cz + id / 2);
-          lengthKnob.userData = { handleType: 'indentLengthen' };
-          gizmoGroup.add(lengthKnob);
-          gizmoHandlesRef.current.push(lengthKnob);
-
-          // Deepen (Y) Downward Cone Handle
-          const depthKnob = new THREE.Mesh(
-            new THREE.ConeGeometry(3.6, 8, 16),
-            new THREE.MeshBasicMaterial({ color: 0xfb7185 })
-          );
-          depthKnob.rotation.x = Math.PI;
-          depthKnob.position.set(cx, yTop + 6, cz);
-          depthKnob.userData = { handleType: 'indentDeepen' };
-          gizmoGroup.add(depthKnob);
-          gizmoHandlesRef.current.push(depthKnob);
+          const ip = indentParams.partId === target.id && indentParams.origin ? indentParams : { ...indentParams, origin: [0, target.h, 0], faceNormal: [0, 1, 0] };
+          const frame = buildFaceFrame(target, ip.origin, ip.faceNormal);
+          const iw = Math.max(4, ip.w);
+          const id = Math.max(4, ip.d);
+          const depth = Math.max(0.8, ip.depth);
+          const fake = { w: 2000, d: 2000, h: 2000, color: target.color };
+          const previewGroup = buildIndentPocketVisual({ ...ip, w: iw, d: id, depth, offsetX: 0, offsetZ: 0 }, fake, true);
+          previewGroup.position.y = -2000;
+          frame.drill.add(previewGroup);
+          const mk = (geo, color, pos, type) => {
+            const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color, depthTest: false }));
+            m.position.set(pos[0], pos[1], pos[2]);
+            m.renderOrder = 30;
+            m.userData = { handleType: type };
+            frame.drill.add(m);
+            gizmoHandlesRef.current.push(m);
+            return m;
+          };
+          mk(new THREE.SphereGeometry(3.4, 16, 16), 0xf97316, [0, -Math.min(depth, 6) + 1.5, 0], 'indentMove');
+          mk(new THREE.BoxGeometry(3.2, 6.5, 3.2), 0xfbbf24, [iw / 2, 1.2, 0], 'indentWiden');
+          mk(new THREE.BoxGeometry(3.2, 6.5, 3.2), 0xfbbf24, [0, 1.2, id / 2], 'indentLengthen');
+          const cone = mk(new THREE.ConeGeometry(3.6, 8, 16), 0xfb7185, [0, 6, 0], 'indentDeepen');
+          cone.rotation.x = Math.PI;
+          gizmoGroup.add(frame.group);
         }
 
         // 4. HOLLOW & RIB TOOL
@@ -1725,7 +2314,7 @@
           gizmoGroup.add(knob);
           gizmoHandlesRef.current.push(knob);
         }
-      }, [parts, selectedIds, activeTool, xrayMode, theme, cutParams, stretchParams, holeParams, indentParams, hollowParams, bevelParams, meshEpoch]);
+      }, [parts, selectedIds, activeTool, xrayMode, theme, cutParams, stretchParams, holeParams, indentParams, threadParams, hollowParams, bevelParams, meshEpoch]);
 
       useEffect(() => {
         rebuildSceneAndGizmos();
@@ -1761,6 +2350,13 @@
         let activePartId = null;
         let activeHandle = null;
         let dragOffset = new THREE.Vector3();
+        // The drag plane stays at the height where the part was grabbed. It used to
+        // follow the part's own height, so stacking moved the plane, the cursor hit
+        // moved with it, the part slid off the stack, dropped, and the cycle repeated.
+        let rightMoved = 0;
+        let zoomAnchor = null;
+        let dragPlaneY = 0;
+        let dragTargetId = null;
 
         const getNDC = (clientX, clientY) => {
           const rect = dom.getBoundingClientRect();
@@ -1770,6 +2366,8 @@
 
         const onContextMenu = (e) => {
           e.preventDefault();
+          // Alt + right-drag is a zoom, and a drag that moved is not a click.
+          if (e.altKey || rightMoved > 4) { rightMoved = 0; return; }
           getNDC(e.clientX, e.clientY);
           raycaster.setFromCamera(pointer, camera);
 
@@ -1808,6 +2406,14 @@
           getNDC(e.clientX, e.clientY);
           raycaster.setFromCamera(pointer, camera);
 
+          rightMoved = 0;
+          if ((e.button === 2 && e.altKey) || (e.button === 1 && e.ctrlKey)) {
+            // Hold-and-drag zoom: Alt + right-drag, or Ctrl + middle-drag. Drag up to zoom in.
+            e.preventDefault();
+            mode = 'zoomDrag';
+            zoomAnchor = { x: e.clientX, y: e.clientY };
+            return;
+          }
           if (e.button === 2) { mode = 'orbit'; return; }
           if (e.button === 1 || stateRef.current.handPanMode) { mode = 'pan'; return; }
 
@@ -1861,14 +2467,8 @@
               if (s.activeTool === 'hole') {
                 const target = s.parts.find(p => p.id === hitId);
                 if (target) {
-                  const pt = hits[0].point;
-                  const local = window.SnapPartMesh.worldToLocal(target, pt);
                   setSelectedIds([hitId]);
-                  setHoleParams(prev => ({
-                    ...prev,
-                    offsetX: +local[0].toFixed(1),
-                    offsetZ: +local[2].toFixed(1)
-                  }));
+                  setHoleParams(prev => ({ ...prev, ...holePickFromHit(target, hits[0]) }));
                   return;
                 }
               }
@@ -1876,17 +2476,8 @@
               if (s.activeTool === 'indent') {
                 const target = s.parts.find(p => p.id === hitId);
                 if (target) {
-                  const pt = hits[0].point;
-                  const local = window.SnapPartMesh.worldToLocal(target, pt);
                   setSelectedIds([hitId]);
-                  setIndentParams(prev => ({
-                    ...prev,
-                    w: Math.min(prev.w, Math.max(6, target.w - 6)),
-                    d: Math.min(prev.d, Math.max(6, target.d - 6)),
-                    depth: Math.min(prev.depth, Math.max(1, target.h - 2)),
-                    offsetX: +local[0].toFixed(1),
-                    offsetZ: +local[2].toFixed(1)
-                  }));
+                  setIndentParams(prev => ({ ...prev, ...holePickFromHit(target, hits[0]) }));
                   return;
                 }
               }
@@ -1900,7 +2491,9 @@
               activePartId = hitId;
               const moving = s.parts.find(p => p.id === hitId);
               if (!moving) return;
-              const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(moving.y || 0));
+              dragPlaneY = hits[0].point.y;
+              dragTargetId = null;
+              const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -dragPlaneY);
               const hitPt = new THREE.Vector3();
               if (!raycaster.ray.intersectPlane(planeAtY, hitPt)) return;
               dragOffset.set(moving.x - hitPt.x, 0, moving.z - hitPt.z);
@@ -1936,6 +2529,12 @@
           prevY = e.clientY;
           const c = camStateRef.current;
 
+          if (mode === 'zoomDrag' || mode === 'orbit') rightMoved += Math.abs(dx) + Math.abs(dy);
+          if (mode === 'zoomDrag') {
+            const speed = stateRef.current.camSettings ? stateRef.current.camSettings.zoomSpeed : 1;
+            if (zoomAnchor) zoomBy(Math.exp(dy * 0.006 * speed), zoomAnchor.x, zoomAnchor.y);
+            return;
+          }
           if (mode === 'orbit') {
             c.theta -= dx * 0.0075;
             c.phi -= dy * 0.0075;
@@ -1958,12 +2557,7 @@
           }
 
           if (mode === 'pan') {
-            const scale = c.radius * 0.0014;
-            const right = new THREE.Vector3(Math.cos(c.theta), 0, -Math.sin(c.theta));
-            const forward = new THREE.Vector3(Math.sin(c.theta), 0, Math.cos(c.theta));
-            c.target.addScaledVector(right, -dx * scale);
-            c.target.addScaledVector(forward, -dy * scale);
-            updateCamera();
+            panBy(dx, dy);
             return;
           }
 
@@ -1983,7 +2577,8 @@
               let sweep = Math.atan2(e.clientY - cy, e.clientX - cx) - Math.atan2(fromY - cy, fromX - cx);
               if (sweep > Math.PI) sweep -= Math.PI * 2;
               if (sweep < -Math.PI) sweep += Math.PI * 2;
-              const rawDelta = sweep * 180 / Math.PI;
+              const toCamera = [cam.position.x - center.x, cam.position.y - center.y, cam.position.z - center.z];
+              const rawDelta = window.SnapPartMesh.dragRotationDelta(target, axisKey, sweep * 180 / Math.PI, toCamera);
               setParts(prev => prev.map(p => {
                 if (p.id !== target.id) return p;
                 let nextVal = (p[axisKey] || 0) + rawDelta;
@@ -2085,13 +2680,14 @@
                 planeStretchDelta: +Math.max(2, Math.min(180, prev.planeStretchDelta + delta)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'holeMove') {
-              const maxX = target.w / 2 - s.holeParams.diameter / 2 - 1;
-              const maxZ = target.d / 2 - s.holeParams.diameter / 2 - 1;
-              setHoleParams(prev => ({
-                ...prev,
-                offsetX: +Math.max(-maxX, Math.min(maxX, prev.offsetX + dx * 0.35)).toFixed(1),
-                offsetZ: +Math.max(-maxZ, Math.min(maxZ, prev.offsetZ + dy * 0.35)).toFixed(1)
-              }));
+              getNDC(e.clientX, e.clientY);
+              raycaster.setFromCamera(pointer, cameraRef.current);
+              const over = raycaster.intersectObjects(partsGroupRef.current.children, true).find((h) => {
+                let o = h.object;
+                while (o && !o.userData.partId) o = o.parent;
+                return o && o.userData.partId === target.id;
+              });
+              if (over) setHoleParams(prev => ({ ...prev, ...holePickFromHit(target, over) }));
             } else if (activeHandle.handleType === 'holeResize') {
               const maxD = Math.min(target.w, target.d) - 4;
               setHoleParams(prev => ({
@@ -2100,27 +2696,28 @@
                 diameter: +Math.max(1.5, Math.min(maxD, prev.diameter + (dx - dy) * 0.25)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'indentMove') {
-              const maxX = Math.max(0, target.w / 2 - s.indentParams.w / 2 - 1);
-              const maxZ = Math.max(0, target.d / 2 - s.indentParams.d / 2 - 1);
-              setIndentParams(prev => ({
-                ...prev,
-                offsetX: +Math.max(-maxX, Math.min(maxX, prev.offsetX + dx * 0.35)).toFixed(1),
-                offsetZ: +Math.max(-maxZ, Math.min(maxZ, prev.offsetZ + dy * 0.35)).toFixed(1)
-              }));
+              getNDC(e.clientX, e.clientY);
+              raycaster.setFromCamera(pointer, cameraRef.current);
+              const over = raycaster.intersectObjects(partsGroupRef.current.children, true).find((h) => {
+                let o = h.object;
+                while (o && !o.userData.partId) o = o.parent;
+                return o && o.userData.partId === target.id;
+              });
+              if (over) setIndentParams(prev => ({ ...prev, ...holePickFromHit(target, over) }));
             } else if (activeHandle.handleType === 'indentWiden') {
               setIndentParams(prev => ({
                 ...prev,
-                w: +Math.max(4, Math.min(target.w - 3, prev.w + dx * 0.45)).toFixed(1)
+                w: +Math.max(4, Math.min(Math.max(target.w, target.d, target.h) - 3, prev.w + dx * 0.45)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'indentLengthen') {
               setIndentParams(prev => ({
                 ...prev,
-                d: +Math.max(4, Math.min(target.d - 3, prev.d + dy * 0.45)).toFixed(1)
+                d: +Math.max(4, Math.min(Math.max(target.w, target.d, target.h) - 3, prev.d + dy * 0.45)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'indentDeepen') {
               setIndentParams(prev => ({
                 ...prev,
-                depth: +Math.max(0.8, Math.min(target.h - 1.2, prev.depth + dy * 0.25)).toFixed(1)
+                depth: +Math.max(0.8, Math.min(Math.max(target.w, target.d, target.h) - 1.2, prev.depth + dy * 0.25)).toFixed(1)
               }));
             } else if (activeHandle.handleType === 'hollowSlide') {
               setHollowParams(prev => ({
@@ -2142,7 +2739,7 @@
 
             getNDC(e.clientX, e.clientY);
             raycaster.setFromCamera(pointer, camera);
-            const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(moving.y || 0));
+            const planeAtY = new THREE.Plane(new THREE.Vector3(0, 1, 0), -dragPlaneY);
             const hitPt = new THREE.Vector3();
             if (!raycaster.ray.intersectPlane(planeAtY, hitPt)) return;
 
@@ -2151,7 +2748,9 @@
             const placed = window.SnapPartMesh.placeDrag(moving, nx, nz, s.parts, {
               magnetSnap: s.magnetSnap,
               stackMode: s.stackMode,
+              targetId: dragTargetId,
             });
+            dragTargetId = placed.targetId;
 
             while (snapGroupRef.current.children.length) {
               const old = snapGroupRef.current.children[0];
@@ -2226,20 +2825,18 @@
 
         const onWheel = (e) => {
           e.preventDefault();
-          const c = camStateRef.current;
+          const settings = stateRef.current.camSettings || { zoomSpeed: 1, panSpeed: 1 };
+          // Line-based wheels report small numbers; scale them to pixels.
+          const unit = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? 400 : 1);
 
           if (e.shiftKey) {
-            const scale = c.radius * 0.0014;
-            const right = new THREE.Vector3(Math.cos(c.theta), 0, -Math.sin(c.theta));
-            const forward = new THREE.Vector3(Math.sin(c.theta), 0, Math.cos(c.theta));
-            c.target.addScaledVector(right, e.deltaX * scale);
-            c.target.addScaledVector(forward, e.deltaY * scale);
-            updateCamera();
+            panBy(-(e.deltaX || 0) * unit * 0.6, -(e.deltaY || 0) * unit * 0.6);
             return;
           }
 
-          c.radius += e.deltaY * 0.85;
-          updateCamera();
+          // Small steps: one wheel notch is about 11 percent, and the camera glides there.
+          const delta = Math.max(-120, Math.min(120, e.deltaY * unit));
+          zoomBy(Math.exp(delta * 0.0011 * settings.zoomSpeed), e.clientX, e.clientY);
         };
 
         dom.addEventListener('contextmenu', onContextMenu);
@@ -2266,6 +2863,21 @@
         const names = { box: 'Solid Block', cylinder: 'Cylinder', tube: 'Hollow Sleeve', bracket: 'L-Bracket' };
         pushUndo('Add ' + (names[shape] || 'part'), '+');
         const colors = [0x38bdf8, 0x818cf8, 0x34d399, 0xf472b6, 0xfbbf24];
+        // New shapes used to cycle through three fixed spots, so the fourth one
+        // landed exactly on the first. Identical boxes on the same spot share every
+        // face, and the graphics card draws those faces as flickering stripes.
+        // Take the usual spot when it is free, otherwise the nearest free one.
+        let spot;
+        if (customPos) {
+          spot = { x: +customPos.x.toFixed(1), z: +customPos.z.toFixed(1) };
+        } else {
+          const usual = { x: (parts.length % 3 - 1) * 38, z: 52 };
+          const bedNow = PRINTER_BEDS[stateRef.current.bedKey] || PRINTER_BEDS.std;
+          const found = window.SnapPartMesh && window.SnapPartMesh.findFreeSpot
+            ? window.SnapPartMesh.findFreeSpot(dims.w, dims.d, bedNow, parts, usual)
+            : usual;
+          spot = { x: +found.x.toFixed(1), z: +found.z.toFixed(1) };
+        }
         const newPart = {
           id: nextId(),
           name: `${names[shape] || 'Part'} ${idCounterRef.current}`,
@@ -2273,9 +2885,9 @@
           w: dims.w,
           d: dims.d,
           h: dims.h,
-          x: customPos ? +customPos.x.toFixed(1) : (parts.length % 3 - 1) * 38,
+          x: spot.x,
           y: 0,
-          z: customPos ? +customPos.z.toFixed(1) : 52,
+          z: spot.z,
           rx: 0,
           ry: 0,
           rz: 0,
@@ -2416,30 +3028,89 @@
         showToast(isHoriz ? 'Split horizontally into two solids' : 'Split vertically into two solids');
       };
 
+      const holeFeatureFrom = (hp, part) => {
+        const placed = hp.partId === part.id && hp.origin;
+        const origin = placed ? hp.origin : [0, part.h, 0];
+        const params = placed ? hp : { ...hp, faceNormal: [0, 1, 0] };
+        const dir = holeDirectionOf(params, part);
+        const row = FAST.BY_ID[hp.preset];
+        const threaded = !!row && hp.fit === 'thread' && hp.shape !== 'polygon';
+        const feat = {
+          type: hp.type === 'blind' ? 'blind' : 'through',
+          diameter: +hp.diameter,
+          origin: origin.map((v) => +v),
+          dir: dir.map((v) => +v.toFixed(5)),
+          preset: hp.preset,
+          fit: hp.fit,
+        };
+        if (feat.type === 'blind') feat.depth = +hp.depth;
+        if (hp.shape && hp.shape !== 'round') { feat.shape = hp.shape; feat.sides = hp.sides; }
+        if (threaded) {
+          feat.thread = { pitch: +hp.pitch, major: row.major, minor: +(row.major - 1.082532 * hp.pitch).toFixed(3), depth: +hp.threadDepth };
+          feat.diameter = feat.thread.minor;
+        }
+        if (hp.head === 'counterbore') feat.head = { kind: 'counterbore', dia: +hp.cbDia, depth: +hp.cbDepth };
+        else if (hp.head === 'countersink') feat.head = { kind: 'countersink', dia: +hp.csDia, angle: +hp.csAngle };
+        if (hp.nut) feat.nut = { shape: hp.nutShape, across: +hp.nutAcross, depth: +hp.nutDepth, side: hp.nutSide, rot: +hp.nutRot || 0 };
+        return feat;
+      };
+
       const applyHoleFeature = () => {
         if (!primaryPart) return;
+        const feat = holeFeatureFrom(holeParams, primaryPart);
         pushUndo('Hole', '◎');
         setParts(prev => prev.map(p => p.id === primaryPart.id ? {
           ...p,
-          features: [...p.features, { ...holeParams }]
+          features: [...p.features, feat]
         } : p));
-        showToast(`Applied ${holeParams.diameter.toFixed(1)} mm ${holeParams.type}`);
+        const where = feat.dir[1] < -0.9 ? 'down' : feat.dir[1] > 0.9 ? 'up' : Math.abs(feat.dir[0]) > 0.9 ? 'along X' : Math.abs(feat.dir[2]) > 0.9 ? 'along Z' : 'at an angle';
+        showToast(`Applied ${feat.diameter.toFixed(1)} mm ${feat.thread ? 'threaded ' : ''}${feat.type} hole ${where}`);
+      };
+
+      // Outside thread: the dimensions come from the shared fastener table, then the print fit is taken off.
+      const threadDims = (tp, part) => {
+        const ext = FAST.externalThread({ id: tp.preset, series: tp.series, fit: tp.fit, diameter: tp.diameter, pitch: tp.pitch });
+        const total = part ? part.h : 1000;
+        const length = Math.max(0.5, Math.min(Number(tp.length) || 10, total));
+        const offset = Math.max(0, Math.min(Number(tp.offset) || 0, total - length));
+        return { ext, length, offset };
+      };
+      const applyThreadFeature = () => {
+        const part = stateRef.current.parts.find(q => q.id === stateRef.current.selectedIds[stateRef.current.selectedIds.length - 1]);
+        if (!part || !(part.shape === 'cylinder' || part.shape === 'tube')) { showToast('Select a cylinder or tube to add a thread.'); return; }
+        const { ext, length, offset } = threadDims(stateRef.current.threadParams, part);
+        const tp = stateRef.current.threadParams;
+        const record = {
+          id: tp.preset, series: tp.series, fit: tp.fit, nominal: ext.nominalMajor,
+          major: ext.major, minor: ext.minor, pitch: +ext.pitch.toFixed(4),
+          length: +length.toFixed(3), start: tp.start, offset: +offset.toFixed(3),
+        };
+        pushUndo('Thread', '⌇');
+        setParts(prev => prev.map(q => q.id === part.id ? { ...q, threads: [...(q.threads || []), record] } : q));
+        showToast('Added ' + (tp.preset === 'custom' ? ext.nominalMajor + ' mm' : tp.preset) + ' x ' + record.pitch + ' thread, ' + record.length + ' mm long');
       };
 
       const applyIndentFeature = () => {
         if (!primaryPart) return;
-        pushUndo('Indent', '⌴');
-        const clampedInd = {
-          ...indentParams,
-          w: Math.min(primaryPart.w - 3, Math.max(4, indentParams.w)),
-          d: Math.min(primaryPart.d - 3, Math.max(4, indentParams.d)),
-          depth: Math.min(primaryPart.h - 1.2, Math.max(0.8, indentParams.depth))
+        const ip = indentParams;
+        const placed = ip.partId === primaryPart.id && ip.origin;
+        const biggest = Math.max(primaryPart.w, primaryPart.d, primaryPart.h);
+        const made = {
+          shape: ip.shape,
+          profile: ip.profile,
+          w: Math.min(biggest - 1, Math.max(4, ip.w)),
+          d: Math.min(biggest - 1, Math.max(4, ip.d)),
+          depth: Math.min(biggest - 1.2, Math.max(0.8, ip.depth)),
+          edgeRadius: ip.edgeRadius,
+          origin: (placed ? ip.origin : [0, primaryPart.h, 0]).map((v) => +v),
+          normal: (placed ? ip.faceNormal : [0, 1, 0]).map((v) => +(+v).toFixed(5)),
         };
+        pushUndo('Indent', '⌴');
         setParts(prev => prev.map(p => p.id === primaryPart.id ? {
           ...p,
-          indents: [...(p.indents || []), clampedInd]
+          indents: [...(p.indents || []), made]
         } : p));
-        showToast(`Applied ${clampedInd.w}×${clampedInd.d}×${clampedInd.depth} mm ${clampedInd.profile} pocket`);
+        showToast(`Applied ${made.w}×${made.d}×${made.depth} mm ${made.profile} pocket`);
       };
 
       const clearAllIndents = () => {
@@ -2488,16 +3159,36 @@
           name: `${primaryPart.name} (${axis ? 'Mirror ' + axis.toUpperCase() : 'Copy'})`,
           x: axis === 'x' ? primaryPart.x + primaryPart.w + 14 : primaryPart.x + 18,
           z: axis === 'z' ? primaryPart.z + primaryPart.d + 14 : primaryPart.z + 18,
-          features: (primaryPart.features || []).map(f => ({
-            ...f,
-            offsetX: axis === 'x' ? -f.offsetX : f.offsetX,
-            offsetZ: axis === 'z' ? -f.offsetZ : f.offsetZ
-          })),
-          indents: (primaryPart.indents || []).map(ind => ({
-            ...ind,
-            offsetX: axis === 'x' ? -ind.offsetX : ind.offsetX,
-            offsetZ: axis === 'z' ? -ind.offsetZ : ind.offsetZ
-          })),
+          features: (primaryPart.features || []).map(f => {
+            if (f.origin) {
+              const flip = axis === 'x' ? 0 : axis === 'z' ? 2 : -1;
+              if (flip < 0) return { ...f, origin: f.origin.slice(), dir: f.dir.slice() };
+              const origin = f.origin.slice();
+              const dir = f.dir.slice();
+              origin[flip] = -origin[flip];
+              dir[flip] = -dir[flip];
+              return { ...f, origin, dir };
+            }
+            return {
+              ...f,
+              offsetX: axis === 'x' ? -f.offsetX : f.offsetX,
+              offsetZ: axis === 'z' ? -f.offsetZ : f.offsetZ
+            };
+          }),
+          indents: (primaryPart.indents || []).map(ind => {
+            if (ind.origin) {
+              const flip = axis === 'x' ? 0 : axis === 'z' ? 2 : -1;
+              const origin = ind.origin.slice();
+              const normal = ind.normal.slice();
+              if (flip >= 0) { origin[flip] = -origin[flip]; normal[flip] = -normal[flip]; }
+              return { ...ind, origin, normal };
+            }
+            return {
+              ...ind,
+              offsetX: axis === 'x' ? -ind.offsetX : ind.offsetX,
+              offsetZ: axis === 'z' ? -ind.offsetZ : ind.offsetZ
+            };
+          }),
           pins: (primaryPart.pins || []).map(pin => ({ ...pin })),
           mesh: primaryPart.mesh ? {
             positions: primaryPart.mesh.positions.slice(),
@@ -2532,7 +3223,7 @@
 
       const importBytes = async (filename, bytes) => {
         const bed = PRINTER_BEDS[stateRef.current.bedKey] || PRINTER_BEDS.std;
-        const parsed = window.SnapPartMesh.parseFile(filename, bytes, bed);
+        const parsed = window.SnapPartMesh.parseFile(filename, bytes, bed, stateRef.current.parts);
         if (!parsed || parsed.error) {
           showToast(parsed && parsed.error ? parsed.error : 'Could not read that file.');
           return parsed;
@@ -2651,6 +3342,59 @@
         const desktop = window.SnapPartDesktop;
         if (desktop && desktop.http) return desktop.http(url, opts);
         return fetch(url).then(async (res) => ({ ok: res.ok, status: res.status, text: await res.text() })).catch(() => ({ ok: false, status: 0, text: '', error: 'network' }));
+      };
+
+      const aiTimeoutSec = Math.max(30, Math.min(3600, Math.round(Number(aiSettings.timeoutSec) || 600)));
+      const aiStream = (url, opts) => {
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.stream) return desktop.stream(url, opts);
+        return aiHttp(url, opts);
+      };
+
+      useEffect(() => {
+        if (!aiBusy) setAiProgress(null);
+      }, [aiBusy]);
+
+      useEffect(() => {
+        if (!aiBusy) return undefined;
+        const timer = setInterval(() => setAiTick((n) => n + 1), 1000);
+        return () => clearInterval(timer);
+      }, [aiBusy]);
+
+      const aiStatusNode = () => {
+        if (!aiBusy) return null;
+        const secs = aiProgress ? Math.max(0, Math.round((Date.now() - aiProgress.startedAt) / 1000)) : 0;
+        const phase = aiProgress ? aiProgress.phase : 'waiting';
+        const text = phase === 'thinking'
+          ? `Thinking… ${aiProgress.thinkingChars} characters of reasoning so far`
+          : phase === 'writing'
+            ? 'Writing the answer…'
+            : 'Waiting for the model to start. A large model on a CPU can take a few minutes.';
+        return (
+          <div data-testid="ai-thinking" data-stamp={aiTick} className="p-2 rounded-xl bg-purple-950/50 border border-purple-500/40 text-purple-100 flex items-center gap-2">
+            <span className="inline-block w-2.5 h-2.5 rounded-full bg-purple-300 animate-pulse shrink-0" />
+            <span className="flex-1 min-w-0">{text} <span className="text-purple-300/80">({secs} s of {aiTimeoutSec} s)</span></span>
+            <button data-testid="ai-stop" type="button" onClick={stopAiWait} className="px-2 py-0.5 rounded border border-purple-400 text-[10px] shrink-0">Stop waiting</button>
+          </div>
+        );
+      };
+
+      const aiNoticeNode = () => (aiFailNotice ? (
+        <div data-testid="ai-fail-notice" className="p-2 rounded-xl bg-amber-950/60 border border-amber-500/50 text-amber-100">
+          <div className="font-semibold">AI help is not working ({aiFailNotice.count} tries failed)</div>
+          <div className="mt-0.5">{aiFailNotice.message}</div>
+          <div className="mt-1 flex gap-1.5">
+            <button type="button" onClick={connectOllama} className="px-2 py-0.5 rounded border border-amber-400 text-[10px]">Check connection</button>
+            <button type="button" onClick={() => { setAiFailNotice(null); aiFailRef.current = { message: '', count: 0 }; }} className="px-2 py-0.5 rounded border border-slate-500 text-[10px]">Dismiss</button>
+          </div>
+        </div>
+      ) : null);
+
+      const stopAiWait = () => {
+        aiRunRef.current += 1;
+        setAiBusy(false);
+        setAiProgress(null);
+        setAiLogs(prev => [...prev, { role: 'assistant', text: 'Stopped waiting. The model may still be working on it in the background.' }]);
       };
 
       const connectOllama = async () => {
@@ -2932,6 +3676,9 @@
         }
 
         setAiBusy(true);
+        aiRunRef.current += 1;
+        const runId = aiRunRef.current;
+        setAiProgress({ startedAt: Date.now(), phase: 'waiting', thinkingChars: 0, contentChars: 0 });
         const target = primaryPart;
         const lower = prompt.toLowerCase();
         let llmOps = null;
@@ -2953,14 +3700,31 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             image: aiImage,
             desktop: !!(window.SnapPartDesktop && window.SnapPartDesktop.isTauri()),
             http: aiHttp,
+            stream: aiStream,
+            timeoutMs: aiTimeoutSec * 1000,
+            onProgress: (p) => {
+              if (aiRunRef.current !== runId) return;
+              setAiProgress(prev => ({ startedAt: prev ? prev.startedAt : Date.now(), phase: p.phase, thinkingChars: p.thinkingChars, contentChars: p.contentChars }));
+            },
           });
+          // The person pressed Stop waiting: drop the late answer.
+          if (aiRunRef.current !== runId) return;
           if (result.ok) {
             llmOps = result.ops;
             llmReply = [result.note, result.summary].filter(Boolean).join(' ');
             setOllamaStatus('connected');
+            aiFailRef.current = { message: '', count: 0 };
+            setAiFailNotice(null);
           } else {
             providerNote = result.message || 'The AI provider could not complete that request.';
             setOllamaStatus('offline');
+            const same = aiFailRef.current.message === providerNote;
+            aiFailRef.current = { message: providerNote, count: same ? aiFailRef.current.count + 1 : 1 };
+            // Three in a row: one notice that keeps the count, not the same line again each time.
+            if (aiFailRef.current.count >= 3) {
+              setAiFailNotice({ message: providerNote, count: aiFailRef.current.count });
+              providerNote = '';
+            }
           }
         }
 
@@ -3009,7 +3773,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             ...prev,
             {
               role: 'assistant',
-              text: providerNote || `Selected "${target.name}" (${target.w}×${target.d}×${target.h} mm). Try specifying a change like "make it 95mm wide", "add a 30x20x4mm pocket indent", "hollow with 2mm walls", or "add an M5 hole".`
+              text: providerNote || (aiFailRef.current.count >= 3 ? 'Still not connected, see the notice above.' : `Selected "${target.name}" (${target.w}×${target.d}×${target.h} mm). Try specifying a change like "make it 95mm wide", "add a 30x20x4mm pocket indent", "hollow with 2mm walls", or "add an M5 hole".`)
             }
           ]);
         }
@@ -3027,6 +3791,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         { id: 'rotate', label: 'Rotate', icon: '↻' },
         { id: 'cut', label: 'Cut / Split', icon: '✂' },
         { id: 'hole', label: 'Hole & Mount', icon: '◎' },
+        { id: 'thread', label: 'Add Thread', icon: '⌇' },
         { id: 'indent', label: 'Indent / Dip', icon: '⌴' },
         { id: 'bevel', label: 'Round / Bevel', icon: '╭' },
         { id: 'hollow', label: 'Hollow & Rib', icon: '回' },
@@ -3140,20 +3905,242 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         showToast('Laid the selection flat on the bed');
       };
 
-      const saveProject = async () => {
+      // =========================================================================
+      // PROJECT FILES: New, Open, Save, Save As, Recent, Exit
+      // =========================================================================
+
+      const PROJECT_FORMAT = 'snappart-3d-project';
+      const projectStem = (name) => String(name || 'SnapPart3D_Project').replace(/\.(snappart|json)$/i, '') || 'SnapPart3D_Project';
+
+      const buildProjectBytes = () => {
         const live = stateRef.current;
-        const payload = JSON.stringify({
-          format: 'snappart-project',
-          version: 1,
+        const cam = camStateRef.current;
+        const project = {
+          format: PROJECT_FORMAT,
+          version: 2,
+          app: APP_VERSION,
+          savedAt: new Date().toISOString(),
           bedKey: live.bedKey,
           unit: live.unit,
-          parts: JSON.parse(snapshotParts(live.parts))
-        });
-        try {
-          await saveBytes('SnapPart3D_Project.json', new TextEncoder().encode(payload), 'application/json', [{ name: 'SnapPart project', extensions: ['json'] }]);
-        } catch (err) {
-          showToast(err && err.message ? String(err.message) : 'Could not save the project.');
+          parts: JSON.parse(snapshotParts(live.parts)),
+          selectedIds: live.selectedIds.slice(),
+          tools: {
+            active: live.activeTool,
+            add: live.addParams, stretch: live.stretchParams, rotate: live.rotateParams, cut: live.cutParams,
+            hole: live.holeParams, thread: live.threadParams, indent: live.indentParams,
+            bevel: live.bevelParams, hollow: live.hollowParams,
+          },
+          view: {
+            theme: live.theme, showGrid: live.showGrid, gridSpacing: live.gridSpacing, xrayMode: live.xrayMode,
+            magnetSnap: live.magnetSnap, safeMode: live.safeMode, stackMode: live.stackMode,
+            camera: { target: [cam.target.x, cam.target.y, cam.target.z], radius: cam.radius, theta: cam.theta, phi: cam.phi },
+          },
+        };
+        return new TextEncoder().encode(JSON.stringify(project));
+      };
+
+      const refreshRecent = async () => {
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri() && desktop.recentProjects) {
+          setRecentFiles(await desktop.recentProjects());
         }
+      };
+
+      const markSaved = (name, path) => {
+        setDocName(name);
+        setDocPath(path || '');
+        setDocDirty(false);
+        docRef.current = { dirty: false, path: path || '', name };
+      };
+
+      // Replace the whole scene. history, selection, tool settings and the camera come with it.
+      const applyProject = (data, name, path) => {
+        const cleanParts = (data.parts || []).filter((part) => part && typeof part === 'object' && part.id && part.w > 0 && part.d > 0 && part.h > 0);
+        historyRef.current = [{ id: ++historySeq.current, label: 'Opened ' + name, icon: '●', parts: JSON.stringify(cleanParts) }];
+        cursorRef.current = 0;
+        gestureRef.current = null;
+        keepRef.current = false;
+        restoreRef.current = true;
+        notePartIds(cleanParts);
+        docQuietRef.current = true;
+        setParts(cleanParts);
+        const known = new Set(cleanParts.map((part) => part.id));
+        setSelectedIds((data.selectedIds || []).filter((id) => known.has(id)));
+        if (data.bedKey && PRINTER_BEDS[data.bedKey]) setBedKey(data.bedKey);
+        if (data.unit === 'in' || data.unit === 'mm') setUnit(data.unit);
+        const tools = data.tools || {};
+        const merge = (setter, saved) => { if (saved && typeof saved === 'object') setter(prev => ({ ...prev, ...saved })); };
+        merge(setAddParams, tools.add); merge(setStretchParams, tools.stretch); merge(setRotateParams, tools.rotate);
+        merge(setCutParams, tools.cut); merge(setHoleParams, tools.hole); merge(setThreadParams, tools.thread);
+        merge(setIndentParams, tools.indent); merge(setBevelParams, tools.bevel); merge(setHollowParams, tools.hollow);
+        if (typeof tools.active === 'string' && tools.active) setActiveTool(tools.active);
+        const view = data.view || {};
+        if (typeof view.theme === 'string') setTheme(view.theme);
+        if (typeof view.showGrid === 'boolean') setShowGrid(view.showGrid);
+        if (typeof view.xrayMode === 'boolean') setXrayMode(view.xrayMode);
+        if (typeof view.magnetSnap === 'boolean') setMagnetSnap(view.magnetSnap);
+        if (typeof view.safeMode === 'boolean') setSafeMode(view.safeMode);
+        if (typeof view.stackMode === 'string') setStackMode(view.stackMode);
+        if (view.gridSpacing > 0) setGridSpacing(view.gridSpacing);
+        if (view.camera && Array.isArray(view.camera.target)) {
+          const c = camStateRef.current;
+          clearCamGoal();
+          c.target.set(+view.camera.target[0] || 0, +view.camera.target[1] || 0, +view.camera.target[2] || 0);
+          c.radius = +view.camera.radius || c.radius;
+          c.theta = +view.camera.theta || 0;
+          c.phi = +view.camera.phi || c.phi;
+          updateCamera();
+        }
+        publishHistory();
+        markSaved(name, path);
+      };
+
+      const loadProjectBytes = (name, path, bytes) => {
+        let data;
+        try {
+          data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+        } catch (err) {
+          showToast('That file is not a SnapPart project.');
+          return false;
+        }
+        const known = data && (data.format === PROJECT_FORMAT || data.format === 'snappart-project');
+        if (!known || !Array.isArray(data.parts)) {
+          showToast('That file is not a SnapPart project.');
+          return false;
+        }
+        if (data.version > 2) {
+          showToast('That project was made by a newer SnapPart. Update the app to open it.');
+          return false;
+        }
+        applyProject(data, name, path);
+        showToast('Opened ' + name);
+        return true;
+      };
+
+      // Ask before throwing away unsaved work. Resolves true when it is fine to go on.
+      const needsSave = () => {
+        const doc = docRef.current;
+        return doc.dirty && (stateRef.current.parts.length > 0 || !!doc.path);
+      };
+      const askUnsaved = (action) => new Promise((resolve) => {
+        setUnsavedAsk({ action, resolve });
+      });
+      const confirmDiscard = async (action) => {
+        if (!needsSave()) return true;
+        const answer = await askUnsaved(action);
+        setUnsavedAsk(null);
+        if (answer === 'cancel') return false;
+        if (answer === 'save') return await saveProject(false);
+        return true;
+      };
+
+      const saveProject = async (asNew) => {
+        if (!window.SnapPartMesh || !stateRef.current.parts) return false;
+        const bytes = buildProjectBytes();
+        const stem = projectStem(docRef.current.name === 'Untitled' ? 'SnapPart3D_Project' : docRef.current.name);
+        const desktop = window.SnapPartDesktop;
+        try {
+          if (desktop && desktop.isTauri()) {
+            const path = await desktop.saveProject(stem + '.snappart', bytes, { reuse: !asNew && !!docRef.current.path });
+            if (!path) return false;
+            const label = String(path).split(/[/\\]/).pop();
+            markSaved(label, path);
+            showToast('Saved ' + label);
+            refreshRecent();
+            return true;
+          }
+          const blob = new Blob([bytes], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = stem + '.snappart';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+          markSaved(stem + '.snappart', '');
+          showToast('Saved ' + stem + '.snappart');
+          return true;
+        } catch (err) {
+          showToast(err && err.message ? String(err.message) : (typeof err === 'string' ? err : 'Could not save the project.'));
+          return false;
+        }
+      };
+
+      const newProject = async () => {
+        setFileMenuOpen(false);
+        if (!(await confirmDiscard('start a new project'))) return;
+        historyRef.current = [{ id: ++historySeq.current, label: 'Empty plate', icon: '●', parts: '[]' }];
+        cursorRef.current = 0;
+        gestureRef.current = null;
+        keepRef.current = false;
+        restoreRef.current = true;
+        docQuietRef.current = true;
+        setParts([]);
+        setSelectedIds([]);
+        setActiveTool('select');
+        setCameraPreset('iso');
+        publishHistory();
+        markSaved('Untitled', '');
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri()) desktop.forgetProject();
+        showToast('New project');
+      };
+
+      const openProjectFile = async (recentPath) => {
+        setFileMenuOpen(false);
+        if (!(await confirmDiscard('open another project'))) return;
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri()) {
+          try {
+            const picked = await desktop.openProject(recentPath || null);
+            if (picked) {
+              loadProjectBytes(picked.name, picked.path, picked.bytes);
+              refreshRecent();
+            }
+          } catch (err) {
+            showToast(err && err.message ? String(err.message) : (typeof err === 'string' ? err : 'Could not open that project.'));
+            refreshRecent();
+          }
+          return;
+        }
+        if (projectInputRef.current) projectInputRef.current.click();
+      };
+
+      const handleProjectFile = async (e) => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+          loadProjectBytes(file.name, '', new Uint8Array(await file.arrayBuffer()));
+        } catch (err) {
+          showToast('Could not read that file.');
+        }
+      };
+
+      const exitApp = async () => {
+        setFileMenuOpen(false);
+        if (!(await confirmDiscard('exit'))) return;
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.isTauri()) {
+          try { await desktop.destroyWindow(); } catch (err) { showToast('Could not close the window.'); }
+          return;
+        }
+        window.__snappartExitRequested = true;
+        showToast('Close this browser tab to exit.');
+        try { window.close(); } catch (err) { /* the browser decides */ }
+      };
+
+      // The window's close button asks too. Everything it needs is read from refs, so one listener is enough.
+      closeGuardRef.current = async (event) => {
+        if (!needsSave()) return;
+        event.preventDefault();
+        const answer = await askUnsaved('close');
+        setUnsavedAsk(null);
+        if (answer === 'cancel') return;
+        if (answer === 'save' && !(await saveProject(false))) return;
+        const desktop = window.SnapPartDesktop;
+        if (desktop && desktop.destroyWindow) await desktop.destroyWindow();
       };
 
       const persistShortcuts = (next) => {
@@ -3191,6 +4178,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         if (s.showExportModal || s.aiSettingsOpen || s.shortcutsOpen || s.cheatOpen) return;
         const tool = s.activeTool;
         if (tool === 'hole') applyHoleFeature();
+        else if (tool === 'thread') applyThreadFeature();
         else if (tool === 'indent') applyIndentFeature();
         else if (tool === 'bevel') applyBevelFeature();
         else if (tool === 'hollow') applyHollowFeature();
@@ -3233,11 +4221,15 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
         else if (actionId === 'combine') mergeSelectedParts();
         else if (actionId === 'hole') setActiveTool('hole');
         else if (actionId === 'cut') setActiveTool('cut');
+        else if (actionId === 'thread') setActiveTool('thread');
         else if (actionId === 'indent') setActiveTool('indent');
         else if (actionId === 'bevel') setActiveTool('bevel');
         else if (actionId === 'hollow') setActiveTool('hollow');
         else if (actionId === 'mirror') setActiveTool('mirror');
-        else if (actionId === 'save') saveProject();
+        else if (actionId === 'new') newProject();
+        else if (actionId === 'open') openProjectFile();
+        else if (actionId === 'save') saveProject(false);
+        else if (actionId === 'saveAs') saveProject(true);
         else if (actionId === 'export') setShowExportModal(true);
         else if (actionId === 'nudgeLeft') nudgeSelected(-1, 0);
         else if (actionId === 'nudgeRight') nudgeSelected(1, 0);
@@ -3293,7 +4285,123 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
           setTimeout(() => resolve(made.map((item) => item.id)), 30);
         }),
         combineSelected: () => mergeSelectedParts(),
+        gpuInfo: () => {
+          const renderer = rendererRef.current;
+          if (!renderer) return null;
+          const gl = renderer.getContext();
+          const ext = gl.getExtension('WEBGL_debug_renderer_info');
+          return {
+            renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+            vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+            version: gl.getParameter(gl.VERSION),
+            depthBits: gl.getParameter(gl.DEPTH_BITS),
+            samples: gl.getParameter(gl.SAMPLES),
+            webgl2: !!renderer.capabilities.isWebGL2,
+            precision: renderer.capabilities.precision,
+          };
+        },
+        // Diagnostic hook for the packaged-app stripe test: switch shadows and
+        // related depth settings live without rebuilding the scene.
+        renderDebug: (opts) => {
+          const renderer = rendererRef.current;
+          const light = keyLightRef.current;
+          const root = partsGroupRef.current;
+          if (!renderer || !light) return false;
+          const o = opts || {};
+          if (o.shadows != null) {
+            renderer.shadowMap.enabled = !!o.shadows;
+            light.castShadow = !!o.shadows;
+          }
+          if (o.shadowType) {
+            renderer.shadowMap.type = { basic: THREE.BasicShadowMap, pcf: THREE.PCFShadowMap, pcfsoft: THREE.PCFSoftShadowMap }[o.shadowType];
+          }
+          if (o.bias != null) light.shadow.bias = o.bias;
+          if (o.normalBias != null) light.shadow.normalBias = o.normalBias;
+          if (light.shadow.map) { light.shadow.map.dispose(); light.shadow.map = null; }
+          if (root) {
+            root.traverse((node) => {
+              if (!node.isMesh) return;
+              const mats = Array.isArray(node.material) ? node.material : [node.material];
+              mats.forEach((m) => {
+                if (o.partOffset != null) m.polygonOffset = !!o.partOffset;
+                if (o.flatShading != null) m.flatShading = !!o.flatShading;
+                m.needsUpdate = true;
+              });
+            });
+          }
+          return true;
+        },
         clearParts: () => { setParts([]); setSelectedIds([]); },
+        selectNone: () => setSelectedIds([]),
+        // Screen position (client pixels) of a point given in a part's own coordinates. Used by tests to click a chosen face.
+        screenPointOfPart: (index, local) => {
+          const part = stateRef.current.parts[index];
+          if (!part) return null;
+          const r = window.SnapPartMesh.rotateXYZ(local[0], local[1] - part.h / 2, local[2], part.rx, part.ry, part.rz);
+          cameraRef.current.updateMatrixWorld(true);
+          const v = new THREE.Vector3(r[0] + (part.x || 0), r[1] + (part.y || 0) + part.h / 2, r[2] + (part.z || 0)).project(cameraRef.current);
+          const rect = mountRef.current.getBoundingClientRect();
+          return { x: (v.x * 0.5 + 0.5) * rect.width + rect.left, y: (-v.y * 0.5 + 0.5) * rect.height + rect.top };
+        },
+        threadPreviewInfo: () => {
+          let meshes = 0;
+          let triangles = 0;
+          if (gizmoGroupRef.current) {
+            gizmoGroupRef.current.traverse((node) => {
+              if (node.userData && node.userData.threadPreview && node.geometry) {
+                meshes += 1;
+                triangles += node.geometry.index ? node.geometry.index.count / 3 : 0;
+              }
+            });
+          }
+          return { meshes, triangles };
+        },
+        cameraState: () => {
+          const c = camStateRef.current;
+          return {
+            radius: c.radius, goalRadius: c.goalRadius, theta: c.theta, phi: c.phi,
+            target: [c.target.x, c.target.y, c.target.z],
+            goalTarget: c.goalTarget ? [c.goalTarget.x, c.goalTarget.y, c.goalTarget.z] : null,
+            settings: stateRef.current.camSettings,
+          };
+        },
+        setCameraAngles: (angles) => {
+          const c = camStateRef.current;
+          if (angles.phi != null) c.phi = angles.phi;
+          if (angles.theta != null) c.theta = angles.theta;
+          updateCamera();
+          const plateNode = bedGroupRef.current && bedGroupRef.current.children.find((n) => n.userData && n.userData.isBed);
+          return {
+            phi: c.phi,
+            theta: c.theta,
+            cameraY: cameraRef.current.position.y,
+            plateOpacity: plateNode ? plateNode.material.opacity : null,
+          };
+        },
+        partDepthOffsets: () => {
+          const rootNode = partsGroupRef.current;
+          const out = [];
+          if (!rootNode) return out;
+          rootNode.traverse((node) => {
+            if (!node.isMesh || node.userData.role !== 'part') return;
+            const m = Array.isArray(node.material) ? node.material[0] : node.material;
+            if (m && m.polygonOffset) out.push(m.polygonOffsetUnits);
+          });
+          return out;
+        },
+        glStatus: () => glStatus,
+        loseContext: () => {
+          const ext = glLoseRef.current;
+          if (!ext) return false;
+          ext.loseContext();
+          return true;
+        },
+        restoreContext: () => {
+          const ext = glLoseRef.current;
+          if (!ext) return false;
+          ext.restoreContext();
+          return true;
+        },
         renderedStats: () => {
           const rootNode = partsGroupRef.current;
           if (!rootNode) return [];
@@ -3341,6 +4449,20 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
       return (
         <div className="h-screen w-screen flex flex-col bg-[#080c14] text-slate-100 overflow-hidden" onClick={() => contextMenu && setContextMenu(null)}>
           <input ref={fileInputRef} data-testid="file-input" type="file" accept=".stl,.3mf,.obj,model/stl,model/3mf" onChange={handleImportFile} className="hidden" />
+          <input ref={projectInputRef} data-testid="project-input" type="file" accept=".snappart,.json,application/json" onChange={handleProjectFile} className="hidden" />
+          {unsavedAsk && (
+            <div data-testid="unsaved-dialog" className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+              <div role="dialog" aria-modal="true" className="w-full max-w-sm glass-panel border border-slate-600 rounded-2xl p-5 shadow-2xl space-y-3">
+                <div className="text-sm font-bold text-white">Save changes to {docName}?</div>
+                <p className="text-xs text-slate-300">You have unsaved changes. Do you want to save them before you {unsavedAsk.action}?</p>
+                <div className="flex flex-wrap justify-end gap-2 pt-1">
+                  <button data-testid="unsaved-cancel" autoFocus onClick={() => unsavedAsk.resolve('cancel')} className="px-3 py-1.5 rounded-lg border border-slate-600 text-slate-200 text-xs hover:bg-slate-800">Cancel</button>
+                  <button data-testid="unsaved-discard" onClick={() => unsavedAsk.resolve('discard')} className="px-3 py-1.5 rounded-lg border border-rose-500/70 text-rose-200 text-xs hover:bg-rose-950/50">Don't save</button>
+                  <button data-testid="unsaved-save" onClick={() => unsavedAsk.resolve('save')} className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold">Save</button>
+                </div>
+              </div>
+            </div>
+          )}
           <input ref={aiImageInputRef} data-testid="ai-image" type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden" onChange={(e) => {
             const file = e.target.files && e.target.files[0];
             if (!file) return;
@@ -3365,6 +4487,63 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   <div className="text-sm font-bold tracking-tight text-white leading-none">SnapPart 3D</div>
                   <div className="text-[10px] text-sky-400 font-medium mt-0.5">Zero-Guesswork CAD</div>
                 </div>
+              </div>
+
+              <div className="relative">
+                <button
+                  data-testid="menu-file"
+                  aria-haspopup="menu"
+                  aria-expanded={fileMenuOpen}
+                  onClick={() => { setFileMenuOpen(o => !o); refreshRecent(); }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${fileMenuOpen ? 'bg-sky-500/20 text-sky-200 border-sky-500/50' : 'bg-slate-950 text-slate-200 border-slate-800 hover:text-white hover:bg-slate-800'}`}
+                >
+                  File
+                </button>
+                {fileMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setFileMenuOpen(false)}></div>
+                    <div data-testid="file-menu" role="menu" className="absolute left-0 top-full mt-1.5 z-50 w-72 glass-panel border border-slate-700 rounded-2xl shadow-2xl py-1.5 text-xs">
+                      {(() => {
+                        const hint = (id) => (shortcutMap[id] || [])[0] || '';
+                        const item = (testid, label, onClick, shortcutId, disabled) => (
+                          <button key={testid} role="menuitem" data-testid={testid} disabled={disabled} onClick={onClick} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200 flex items-center justify-between gap-3 disabled:opacity-40">
+                            <span>{label}</span><span className="text-[10px] text-slate-500 font-mono-num">{shortcutId ? hint(shortcutId) : ''}</span>
+                          </button>
+                        );
+                        const isDesktop = !!(window.SnapPartDesktop && window.SnapPartDesktop.isTauri());
+                        return (
+                          <>
+                            {item('file-new', 'New', () => newProject(), 'new')}
+                            {item('file-open', 'Open...', () => openProjectFile(), 'open')}
+                            <div className="my-1 border-t border-slate-800"></div>
+                            {item('file-save', 'Save', () => { setFileMenuOpen(false); saveProject(false); }, 'save')}
+                            {item('file-saveas', 'Save As...', () => { setFileMenuOpen(false); saveProject(true); }, 'saveAs')}
+                            <div className="my-1 border-t border-slate-800"></div>
+                            {item('file-import', 'Import STL, 3MF, OBJ...', () => { setFileMenuOpen(false); requestImport(); }, 'import')}
+                            {item('file-export-stl', 'Export STL...', () => { setFileMenuOpen(false); downloadSTL(); })}
+                            {item('file-export-3mf', 'Export 3MF...', () => { setFileMenuOpen(false); download3MF(); })}
+                            <div className="my-1 border-t border-slate-800"></div>
+                            <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-slate-500">Recent Files</div>
+                            <div data-testid="recent-files">
+                              {recentFiles.length === 0 && (
+                                <div className="px-3 py-1.5 text-slate-500">{isDesktop ? 'No recent projects yet' : 'Recent files are kept by the desktop app'}</div>
+                              )}
+                              {recentFiles.map((file, index) => (
+                                <button key={file.path} role="menuitem" data-testid={'recent-' + index} title={file.path} onClick={() => openProjectFile(file.path)} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200 truncate">{file.name}</button>
+                              ))}
+                            </div>
+                            <div className="my-1 border-t border-slate-800"></div>
+                            {item('file-exit', 'Exit', () => exitApp())}
+                          </>
+                        );
+                      })()}
+                    </div>
+                  </>
+                )}
+              </div>
+              <div data-testid="doc-name" title={docPath || docName} className="hidden lg:flex items-center gap-1 max-w-[150px] text-[11px] text-slate-300">
+                <span className="truncate">{docName}</span>
+                {docDirty && <span data-testid="doc-dirty" className="text-amber-400" title="Unsaved changes">●</span>}
               </div>
 
               <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5">
@@ -3483,7 +4662,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               className="fixed z-20 glass-panel border border-slate-700/90 rounded-2xl p-2 shadow-xl"
             >
               <div
-                onPointerDown={(e) => startPanelDrag(e, 'stackPill', stackPillPos.x, stackPillPos.y, 260)}
+                onPointerDown={(e) => startPanelDrag(e, 'stackPill', stackPillPos.x, stackPillPos.y, 260)} style={PANEL_TOUCH}
                 title="Click and drag to move this panel"
                 className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-slate-400 font-semibold px-1.5 pb-1 cursor-grab active:cursor-grabbing"
               >
@@ -3521,7 +4700,21 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             )}
 
             {/* 3. 3D BUILD VIEWPORT */}
-            <div ref={mountRef} data-testid="viewport" className="flex-1 h-full w-full relative cursor-grab active:cursor-grabbing">
+            <div ref={mountRef} data-testid="viewport" title="Wheel zoom, Alt + right-drag or Ctrl + middle-drag zoom, right-drag orbit, middle-drag or Shift + wheel pan" className="flex-1 h-full w-full relative cursor-grab active:cursor-grabbing">
+              {glStatus !== 'ok' && (
+                <div data-testid="gl-status" role="alert" className="absolute inset-0 flex items-center justify-center z-30 bg-slate-950/90">
+                  <div className="glass-panel border border-rose-500/60 rounded-2xl px-5 py-4 text-center max-w-md">
+                    <div className="text-sm font-semibold text-white">
+                      {glStatus === 'lost' ? 'The 3D view was interrupted' : '3D graphics are not available'}
+                    </div>
+                    <p className="text-xs text-slate-300 mt-1">
+                      {glStatus === 'lost'
+                        ? 'The graphics driver reset. The view will come back by itself in a moment. If it does not, close and reopen SnapPart 3D.'
+                        : 'SnapPart 3D could not start WebGL on this computer. Update your graphics driver, turn off any remote-desktop GPU limits, then restart the app.'}
+                    </p>
+                  </div>
+                </div>
+              )}
               {parts.length === 0 && (
                 <div data-testid="empty-hint" className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
                   <div className="glass-panel border border-slate-700 rounded-2xl px-5 py-4 text-center max-w-sm">
@@ -3530,6 +4723,21 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   </div>
                 </div>
               )}
+            </div>
+
+            {/* XYZ ORIENTATION GIZMO: follows the camera; click an axis to look along it */}
+            <div data-testid="axis-gizmo" className="absolute bottom-16 left-4 z-20 w-[100px] h-[100px] rounded-2xl glass-panel border border-slate-700/80 shadow-xl select-none" title="Click an axis to snap the view to it">
+              <svg viewBox="0 0 100 100" width="100" height="100">
+                {AXIS_DEFS.map((def) => (
+                  <line key={def.id + '-l'} ref={(n) => { axisGizmoRef.current[def.id] = Object.assign(axisGizmoRef.current[def.id] || {}, { line: n }); }} x1="50" y1="50" x2="50" y2="50" stroke={def.color} strokeWidth={def.sign > 0 ? 2.5 : 1} strokeOpacity={def.sign > 0 ? 1 : 0.45} />
+                ))}
+                {AXIS_DEFS.map((def) => (
+                  <g key={def.id + '-d'} data-testid={'axis-' + def.id} ref={(n) => { axisGizmoRef.current[def.id] = Object.assign(axisGizmoRef.current[def.id] || {}, { dot: n }); }} onClick={() => snapViewToAxis(def)} style={{ cursor: 'pointer' }} transform="translate(50 50)">
+                    <circle r={def.sign > 0 ? 9 : 6} fill={def.color} fillOpacity={def.sign > 0 ? 1 : 0.35} stroke={def.color} />
+                    {def.sign > 0 && <text textAnchor="middle" dominantBaseline="central" fontSize="10" fontWeight="700" fill="#fff" style={{ pointerEvents: 'none' }}>{def.label}</text>}
+                  </g>
+                ))}
+              </svg>
             </div>
 
             {/* BOTTOM-LEFT CAMERA + GRID + X-RAY VIEWPORT CONTROLS */}
@@ -3546,8 +4754,42 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               >
                 Pan
               </button>
-              <button onClick={() => { camStateRef.current.radius -= 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">+</button>
-              <button onClick={() => { camStateRef.current.radius += 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">−</button>
+              <button onClick={() => { clearCamGoal(); camStateRef.current.radius -= 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">+</button>
+              <button onClick={() => { clearCamGoal(); camStateRef.current.radius += 35; updateCamera(); }} className="w-7 h-7 rounded-xl text-sm font-bold text-slate-300 hover:text-white hover:bg-slate-800">−</button>
+              <div className="w-px h-5 bg-slate-700 mx-0.5"></div>
+              <div className="relative">
+                <button
+                  data-testid="camera-settings-open"
+                  onClick={() => setCamPanelOpen(o => !o)}
+                  title="Camera controls and sensitivity"
+                  className={`px-2.5 py-1 rounded-xl text-xs font-medium transition ${camPanelOpen ? 'bg-sky-500/25 text-sky-300' : 'text-slate-300 hover:text-white hover:bg-slate-800'}`}
+                >
+                  Camera
+                </button>
+                {camPanelOpen && (
+                  <div data-testid="camera-settings" className="absolute bottom-full left-0 mb-2 w-72 glass-panel border border-slate-700 rounded-2xl p-3 shadow-2xl text-xs text-slate-300 space-y-2.5 z-30">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white">Camera</span>
+                      <button type="button" onClick={() => setCamPanelOpen(false)} className="text-slate-400 hover:text-white px-1" aria-label="Close camera settings">✕</button>
+                    </div>
+                    <label className="block">Zoom speed <strong data-testid="cam-zoom-value" className="text-sky-300">{camSettings.zoomSpeed.toFixed(2)}×</strong>
+                      <input data-testid="cam-zoom-speed" type="range" min="0.2" max="4" step="0.05" value={camSettings.zoomSpeed} onChange={(e) => setCamSettings(prev => ({ ...prev, zoomSpeed: Number(e.target.value) }))} className="w-full" />
+                    </label>
+                    <label className="block">Pan speed <strong data-testid="cam-pan-value" className="text-sky-300">{camSettings.panSpeed.toFixed(2)}×</strong>
+                      <input data-testid="cam-pan-speed" type="range" min="0.2" max="4" step="0.05" value={camSettings.panSpeed} onChange={(e) => setCamSettings(prev => ({ ...prev, panSpeed: Number(e.target.value) }))} className="w-full" />
+                    </label>
+                    <button data-testid="cam-reset" type="button" onClick={() => setCamSettings({ zoomSpeed: 1, panSpeed: 1 })} className="px-2 py-1 rounded-lg border border-slate-600 hover:bg-slate-800">Reset to 1×</button>
+                    <ul data-testid="camera-help" className="text-[11px] text-slate-400 space-y-0.5 border-t border-slate-700 pt-2">
+                      <li><strong className="text-slate-200">Wheel / pinch:</strong> zoom toward the cursor</li>
+                      <li><strong className="text-slate-200">Alt + right-drag:</strong> zoom (drag up = in)</li>
+                      <li><strong className="text-slate-200">Ctrl + middle-drag:</strong> zoom (drag up = in)</li>
+                      <li><strong className="text-slate-200">Right-drag:</strong> orbit</li>
+                      <li><strong className="text-slate-200">Middle-drag or Pan button:</strong> pan</li>
+                      <li><strong className="text-slate-200">Shift + wheel:</strong> pan</li>
+                    </ul>
+                  </div>
+                )}
+              </div>
               <div className="w-px h-5 bg-slate-700 mx-0.5"></div>
               <button
                 onClick={() => setShowGrid(g => !g)}
@@ -3585,12 +4827,15 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               <span>•</span>
               <span><strong className="text-slate-200">Scroll / Pinch:</strong> Zoom</span>
               <span>•</span>
+              <span><strong className="text-slate-200">Alt + Right-Drag:</strong> Zoom</span>
+              <span>•</span>
               <span><strong className="text-slate-200">Right-Click:</strong> Menu</span>
             </div>
 
             {/* RIGHT-CLICK CONTEXT MENU */}
             {contextMenu && (
               <div
+                data-testid="context-menu"
                 style={{ left: contextMenu.x, top: contextMenu.y }}
                 onClick={(e) => e.stopPropagation()}
                 className="fixed z-50 w-56 glass-panel border border-slate-700 rounded-2xl shadow-2xl py-1.5 text-xs overflow-hidden"
@@ -3611,6 +4856,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     <button onClick={() => { setActiveTool('rotate'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Rotate (X / Y / Z)</button>
                     <button onClick={() => { setActiveTool('cut'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Cut / Split Here</button>
                     <button onClick={() => { setActiveTool('hole'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Add Hole / Mount</button>
+                    {(() => { const hit = parts.find(q => q.id === contextMenu.partId); return hit && (hit.shape === 'cylinder' || hit.shape === 'tube') ? (
+                      <button data-testid="ctx-add-thread" onClick={() => { setActiveTool('thread'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-amber-300 font-medium">Add Thread</button>
+                    ) : null; })()}
                     <button onClick={() => { setActiveTool('indent'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-orange-300 font-medium">Add Indent / Pocket Dip</button>
                     <button onClick={() => { setActiveTool('hollow'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Hollow / Reinforce Ribs</button>
                     <button onClick={() => { setActiveTool('bevel'); setContextMenu(null); }} className="w-full px-3 py-1.5 text-left hover:bg-slate-800 text-slate-200">Round / Bevel Edges</button>
@@ -3663,25 +4911,33 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
               data-testid="dock"
               style={
                 inspectorLayout.floating
-                  ? { left: inspectorLayout.x, top: inspectorLayout.y, width: inspectorLayout.w, height: inspectorLayout.h }
+                  ? (inspectorLayout.autoH
+                    // Fits its contents, up to the room above the history bar. The tool body scrolls inside when it needs more.
+                    ? { left: inspectorLayout.x, top: inspectorLayout.y, width: inspectorLayout.w, maxHeight: Math.max(160, bottomLimit() - inspectorLayout.y) }
+                    : { left: inspectorLayout.x, top: inspectorLayout.y, width: inspectorLayout.w, height: Math.min(inspectorLayout.h, Math.max(160, bottomLimit() - inspectorLayout.y)) })
                   : { width: inspectorLayout.w }
               }
               className={`${
                 inspectorLayout.floating
                   ? 'fixed z-30 rounded-2xl border border-slate-700/90 shadow-2xl'
                   : 'relative max-w-[92vw] h-full border-l border-slate-800 z-20 shrink-0'
-              } glass-panel flex flex-col overflow-hidden`}
+              } ${dockHint === 'dock' || dockHint === 'edge' && !inspectorLayout.floating ? 'ring-4 ring-sky-400/80' : ''} glass-panel flex flex-col overflow-hidden`}
             >
+              {dockHint === 'dock' && (
+                <div data-testid="dock-hint" className="absolute inset-0 z-50 pointer-events-none flex items-center justify-center bg-sky-500/15 text-sky-100 font-bold text-sm text-center px-6">
+                  Release to dock AI Help here
+                </div>
+              )}
               <div
                 data-testid="dock-resize"
-                onPointerDown={(e) => startPanelResize(e, 'inspector', 'w', inspectorLayout)}
+                onPointerDown={(e) => startPanelResize(e, 'inspector', 'w', inspectorLayout)} style={PANEL_TOUCH}
                 title="Drag edge to resize the docked panels together"
                 className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-sky-400/50 transition z-40"
               />
 
               <div
-                onPointerDown={(e) => startPanelDrag(e, 'inspector', inspectorLayout.x, inspectorLayout.y, inspectorLayout.w)}
-                onDoubleClick={() => setInspectorLayout(prev => ({ ...prev, floating: !prev.floating }))}
+                onPointerDown={(e) => startPanelDrag(e, 'inspector', inspectorLayout.x, inspectorLayout.y, inspectorLayout.w)} style={PANEL_TOUCH}
+                onDoubleClick={toggleDockFloat}
                 data-testid="tools-header"
                 title="Drag header to move (drag to screen edge to auto-fit & dock)"
                 className="px-4 py-3 border-b border-slate-800 bg-slate-900/70 flex items-center justify-between cursor-grab active:cursor-grabbing"
@@ -3693,18 +4949,28 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       {activeTool === 'select' ? (primaryPart?.name || 'Workspace') : activeTool === 'indent' ? 'Indent / Pocket Dip' : `${activeTool} Tool`}
                     </h2>
                     <p className="text-[11px] text-slate-400 truncate">
-                      {inspectorLayout.floating ? 'Drag edges to resize • Drag to screen edge to dock' : 'Drag header to undock • Drag left edge to resize'}
+                      {inspectorLayout.floating ? 'Drag any edge or corner to resize • Drag to the screen edge, or press Dock' : 'Drag this title bar away, or press Undock, to float it'}
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  {inspectorLayout.floating && (
+                  {inspectorLayout.floating ? (
                     <button
+                      data-testid="dock-button"
                       onClick={() => setInspectorLayout(prev => ({ ...prev, floating: false, w: 384 }))}
                       title="Dock back to right sidebar"
                       className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-semibold text-sky-300"
                     >
                       Dock
+                    </button>
+                  ) : (
+                    <button
+                      data-testid="undock-button"
+                      onClick={toggleDockFloat}
+                      title="Float this panel so you can move and resize it"
+                      className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-semibold text-sky-300"
+                    >
+                      Undock
                     </button>
                   )}
                   <button
@@ -3718,14 +4984,21 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 </div>
               </div>
               {panelsStacked && (
-                <div data-testid="panel-tabs" className="flex items-center gap-2 px-3 py-1 border-b border-slate-800 bg-slate-950">
-                  <span className="text-[11px] text-sky-300">Tools</span>
-                  <span className="text-[11px] text-purple-300">AI</span>
+                <div data-testid="panel-tabs" role="tablist" className="flex items-center gap-1 px-3 py-1 border-b border-slate-800 bg-slate-950">
+                  <button data-testid="dock-tab-tools" type="button" role="tab" aria-selected={dockView !== 'ai'}
+                    onClick={() => setDockView(dockView === 'tools' ? 'both' : 'tools')}
+                    className={`px-2 py-0.5 rounded text-[11px] ${dockView !== 'ai' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-white'}`}>Tools</button>
+                  <button data-testid="dock-tab-ai" type="button" role="tab" aria-selected={ollamaOpen && dockView !== 'tools'}
+                    onClick={() => {
+                      if (!ollamaOpen) { setOllamaOpen(true); setDockView('both'); return; }
+                      setDockView(dockView === 'ai' ? 'both' : 'ai');
+                    }}
+                    className={`px-2 py-0.5 rounded text-[11px] ${ollamaOpen && dockView !== 'tools' ? 'bg-purple-500/20 text-purple-300' : 'text-slate-400 hover:text-white'}`}>AI</button>
                   <button data-testid="split-panels" type="button" onClick={() => setPanelsStacked(false)} className="ml-auto text-[11px] text-slate-400">Split</button>
                 </div>
               )}
 
-              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
+              <div data-testid="dock-body" className={`${panelsStacked && ollamaOpen && dockView === 'ai' ? 'hidden' : 'flex-1'} min-h-0 overflow-y-auto p-4 space-y-4 text-xs`}>
                 {/* ADD / IMPORT TOOL */}
                 {activeTool === 'add' && (
                   <>
@@ -4076,123 +5349,278 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 )}
 
                 {/* HOLE & MOUNT TOOL */}
-                {activeTool === 'hole' && primaryPart && (
+                {activeTool === 'hole' && primaryPart && (() => {
+                  const hp = holeParams;
+                  const placed = hp.partId === primaryPart.id && hp.origin;
+                  const origin = placed ? hp.origin : [0, primaryPart.h, 0];
+                  const dir = holeDirectionOf(placed ? hp : { ...hp, faceNormal: [0, 1, 0] }, primaryPart);
+                  let line = null;
+                  try { line = window.SnapPartMesh.holeLine(primaryPart, origin, dir); } catch (err) { line = null; }
+                  const row = FAST.BY_ID[hp.preset];
+                  const standard = !!row;
+                  const thickness = line ? line.thickness : primaryPart.h;
+                  const help = standard ? FAST.lengthHelper({
+                    id: hp.preset,
+                    thickness: hp.type === 'blind' ? Math.min(thickness, hp.depth) : thickness,
+                    head: hp.head,
+                    headDepth: hp.head === 'counterbore' ? hp.cbDepth : hp.head === 'countersink' ? Math.max(0, (hp.csDia - hp.diameter) / 2 / Math.tan(((hp.csAngle || 90) / 2) * Math.PI / 180)) : 0,
+                    nut: hp.nut, nutSide: hp.nutSide, nutDepth: hp.nutDepth,
+                    thread: hp.fit === 'thread', threadDepth: hp.threadDepth,
+                  }) : { text: 'Pick a fastener size to see which bolt length fits.' };
+                  const sel = 'mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white';
+                  const chip = (on, tone) => `py-1.5 px-2 rounded-lg border font-medium ${on ? (tone || 'border-rose-400 bg-rose-500/20 text-rose-200') : 'border-slate-800 bg-slate-900 text-slate-400'}`;
+                  const setFastener = (id, fit, series) => {
+                    if (id === 'custom') { setHoleParams(p => ({ ...p, preset: 'custom', fit: 'normal' })); return; }
+                    setHoleParams(p => ({ ...p, preset: id, fit, series, ...fastenerDefaults(id, fit, series), head: p.head, nut: p.nut }));
+                  };
+                  const dirName = Math.abs(dir[0]) > 0.99 ? (dir[0] > 0 ? '+X' : '−X') : Math.abs(dir[1]) > 0.99 ? (dir[1] > 0 ? '+Y (up)' : '−Y (down)') : Math.abs(dir[2]) > 0.99 ? (dir[2] > 0 ? '+Z' : '−Z') : 'angled';
+                  return (
                   <>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {[
-                        { id: 'through', label: 'Through Hole' },
-                        { id: 'countersink', label: 'Countersink' },
-                        { id: 'slot', label: 'Adjust Slot' },
-                        { id: 'boss', label: 'Screw Boss' }
-                      ].map(t => (
-                        <button
-                          key={t.id}
-                          onClick={() => setHoleParams(p => ({ ...p, type: t.id }))}
-                          className={`py-1.5 px-2 rounded-lg border font-medium ${holeParams.type === t.id ? 'border-rose-400 bg-rose-500/20 text-rose-200' : 'border-slate-800 bg-slate-900 text-slate-400'}`}
-                        >
-                          {t.label}
-                        </button>
-                      ))}
+                    <div data-testid="hole-help" className="text-[11px] leading-snug text-slate-400 bg-slate-900/70 border border-slate-800 rounded-lg px-2 py-1.5">
+                      Click any face of the part to place the hole. The preview shows what will be cut. Press Apply to cut it.
                     </div>
 
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button data-testid="hole-type-through" onClick={() => setHoleParams(p => ({ ...p, type: 'through' }))} className={chip(hp.type === 'through')}>Through hole</button>
+                      <button data-testid="hole-type-blind" onClick={() => setHoleParams(p => ({ ...p, type: 'blind' }))} className={chip(hp.type === 'blind')}>Blind (set depth)</button>
+                    </div>
+                    {hp.type === 'blind' && (
+                      <SliderWithInput
+                        label="Hole depth"
+                        valueMm={hp.depth}
+                        minMm={0.5}
+                        maxMm={Math.max(1, +(thickness - 0.2).toFixed(1))}
+                        stepMm={0.1}
+                        unit={unit}
+                        accentClass="text-rose-300"
+                        onChangeMm={v => setHoleParams(p => ({ ...p, depth: +v.toFixed(1) }))}
+                      />
+                    )}
+
                     <div className="grid grid-cols-2 gap-2">
-                      <label className="text-[11px] text-slate-400">Fastener
-                        <select data-testid="fastener-preset" value={holeParams.preset || 'M4'} onChange={(e) => {
-                          const spec = fastenerHole(e.target.value, holeParams.fit || 'normal', holeParams.pitch || 'coarse');
-                          setHoleParams(p => ({ ...p, preset: e.target.value, diameter: spec ? spec.diameter : p.diameter, pitchMm: spec ? spec.pitch : p.pitchMm }));
-                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
-                          {Object.keys(FASTENERS).map((id) => <option key={id} value={id}>{id}</option>)}
+                      <label className="text-[11px] text-slate-400">Size
+                        <select data-testid="fastener-preset" value={hp.preset || 'custom'} onChange={(e) => setFastener(e.target.value, hp.fit === 'tap' || hp.fit === 'thread' ? hp.fit : (hp.fit || 'normal'), hp.series || 'coarse')} className={sel}>
+                          <option value="custom">Custom diameter</option>
+                          <optgroup label="Metric">
+                            {FAST.TABLE.filter(r => r.system === 'metric').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
+                          <optgroup label="SAE / inch">
+                            {FAST.TABLE.filter(r => r.system === 'imperial').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
                         </select>
                       </label>
                       <label className="text-[11px] text-slate-400">Fit
-                        <select data-testid="fastener-fit" value={holeParams.fit || 'normal'} onChange={(e) => {
-                          const spec = fastenerHole(holeParams.preset || 'M4', e.target.value, holeParams.pitch || 'coarse');
-                          setHoleParams(p => ({ ...p, fit: e.target.value, diameter: spec ? (p.tap ? spec.tap : spec.diameter) : p.diameter }));
-                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
-                          <option value="close">Close</option>
-                          <option value="normal">Normal</option>
-                          <option value="loose">Loose</option>
+                        <select data-testid="fastener-fit" disabled={!standard} value={hp.fit || 'normal'} onChange={(e) => setFastener(hp.preset, e.target.value, hp.series || 'coarse')} className={sel + ' disabled:opacity-40'}>
+                          <option value="close">Clearance, close</option>
+                          <option value="normal">Clearance, normal</option>
+                          <option value="loose">Clearance, loose</option>
+                          <option value="tap">Tap drill size</option>
+                          <option value="thread">Threaded (modelled)</option>
                         </select>
                       </label>
-                      <label className="text-[11px] text-slate-400">Pitch
-                        <select data-testid="fastener-pitch" value={holeParams.pitch || 'coarse'} onChange={(e) => {
-                          const spec = fastenerHole(holeParams.preset || 'M4', holeParams.fit || 'normal', e.target.value);
-                          setHoleParams(p => ({ ...p, pitch: e.target.value, pitchMm: spec ? spec.pitch : p.pitchMm, diameter: p.tap && spec ? spec.tap : p.diameter }));
-                        }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
-                          <option value="coarse">Coarse</option>
-                          <option value="fine">Fine</option>
+                      <label className="text-[11px] text-slate-400">Thread series
+                        <select data-testid="fastener-pitch" disabled={!standard} value={hp.series || 'coarse'} onChange={(e) => setFastener(hp.preset, hp.fit || 'normal', e.target.value)} className={sel + ' disabled:opacity-40'}>
+                          <option value="coarse">{row && row.system === 'imperial' ? 'UNC (coarse)' : 'Coarse'}</option>
+                          <option value="fine">{row && row.system === 'imperial' ? 'UNF (fine)' : 'Fine'}</option>
                         </select>
                       </label>
                       <label className="text-[11px] text-slate-400">Shape
-                        <select data-testid="hole-shape" value={holeParams.shape || 'round'} onChange={(e) => setHoleParams(p => ({ ...p, shape: e.target.value, sides: e.target.value === 'polygon' ? (p.sides || 6) : p.sides }))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                        <select data-testid="hole-shape" value={hp.shape || 'round'} onChange={(e) => setHoleParams(p => ({ ...p, shape: e.target.value, sides: e.target.value === 'polygon' ? (p.sides || 6) : p.sides }))} className={sel}>
                           <option value="round">Round</option>
-                          <option value="ellipse">Ellipse</option>
                           <option value="polygon">Polygon</option>
                         </select>
                       </label>
                     </div>
-                    {(holeParams.shape === 'polygon') && (
+                    {(hp.shape === 'polygon') && (
                       <label className="text-[11px] text-slate-400 block">Sides
-                        <select data-testid="hole-sides" value={holeParams.sides || 6} onChange={(e) => setHoleParams(p => ({ ...p, sides: Number(e.target.value) }))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white">
+                        <select data-testid="hole-sides" value={hp.sides || 6} onChange={(e) => setHoleParams(p => ({ ...p, sides: Number(e.target.value) }))} className={sel}>
                           {[[3, 'Triangle'], [4, 'Square'], [5, 'Pentagon'], [6, 'Hexagon'], [8, 'Octagon'], [12, '12 sides']].map(([n, name]) => <option key={n} value={n}>{name}</option>)}
                         </select>
                       </label>
                     )}
-                    <button data-testid="hole-tap" type="button" onClick={() => {
-                      const spec = fastenerHole(holeParams.preset || 'M4', holeParams.fit || 'normal', holeParams.pitch || 'coarse');
-                      setHoleParams(p => ({ ...p, tap: !p.tap, diameter: spec ? (p.tap ? spec.diameter : spec.tap) : p.diameter }));
-                    }} className="w-full py-1.5 rounded-lg border border-slate-700 text-slate-200">{holeParams.tap ? 'Tap hole (minor diameter)' : 'Clearance hole'}</button>
+
+                    <SliderWithInput
+                      label="Hole Width / Diameter (or Drag Ring)"
+                      valueMm={hp.diameter}
+                      minMm={1.5}
+                      maxMm={Math.max(4, Math.min(primaryPart.w, primaryPart.d, primaryPart.h) * 0.95)}
+                      stepMm={0.1}
+                      unit={unit}
+                      accentClass="text-rose-300"
+                      onChangeMm={v => setHoleParams(p => ({ ...p, preset: 'custom', fit: 'normal', diameter: +v.toFixed(2) }))}
+                    />
+                    {standard && hp.fit === 'thread' && (
+                      <div className="space-y-3 border-l-2 border-rose-500/40 pl-2">
+                        <SliderWithInput
+                          label="Thread pitch"
+                          valueMm={hp.pitch}
+                          minMm={0.2}
+                          maxMm={3}
+                          stepMm={0.05}
+                          unit={unit}
+                          accentClass="text-rose-300"
+                          onChangeMm={v => setHoleParams(p => ({ ...p, pitch: +v.toFixed(3), diameter: +(row.major - 1.082532 * v).toFixed(2) }))}
+                        />
+                        <SliderWithInput
+                          label="Thread depth"
+                          valueMm={Math.min(hp.threadDepth, hp.type === 'blind' ? hp.depth : thickness)}
+                          minMm={1}
+                          maxMm={Math.max(2, +(hp.type === 'blind' ? hp.depth : thickness).toFixed(1))}
+                          stepMm={0.5}
+                          unit={unit}
+                          accentClass="text-rose-300"
+                          onChangeMm={v => setHoleParams(p => ({ ...p, threadDepth: +v.toFixed(1) }))}
+                        />
+                        <div className="text-[10px] text-slate-500">Modelled right-hand thread, {FAST.label(row)}: major {row.major} mm, pitch {(+hp.pitch).toFixed(3)} mm. Larger models take a moment to build.</div>
+                      </div>
+                    )}
+
                     <div>
-                      <div className="text-slate-300 font-medium mb-1">Quick Hardware Preset</div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {Object.entries(HOLE_PRESET_DIAMS).map(([sz, diam]) => (
-                          <button
-                            key={sz}
-                            onClick={() => setHoleParams(p => ({ ...p, preset: sz, diameter: diam }))}
-                            className={`py-1.5 rounded-lg border font-mono-num font-semibold ${holeParams.preset === sz ? 'border-rose-400 bg-rose-500/20 text-white' : 'border-slate-800 bg-slate-900 text-slate-400'}`}
-                          >
-                            {sz}
-                          </button>
+                      <div className="text-slate-300 font-medium mb-1">Screw head</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <button data-testid="hole-head-none" onClick={() => setHoleParams(p => ({ ...p, head: 'none' }))} className={chip(hp.head === 'none', 'border-orange-400 bg-orange-500/20 text-orange-200')}>Plain</button>
+                        <button data-testid="hole-head-counterbore" onClick={() => setHoleParams(p => ({ ...p, head: 'counterbore' }))} className={chip(hp.head === 'counterbore', 'border-orange-400 bg-orange-500/20 text-orange-200')}>Counterbore</button>
+                        <button data-testid="hole-head-countersink" onClick={() => setHoleParams(p => ({ ...p, head: 'countersink' }))} className={chip(hp.head === 'countersink', 'border-orange-400 bg-orange-500/20 text-orange-200')}>Countersink</button>
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-1">Counterbore fits a socket head cap screw. Countersink fits a flat head screw ({row ? row.flatAngle : 90}°).</div>
+                    </div>
+                    {hp.head === 'counterbore' && (
+                      <div className="space-y-3">
+                        <SliderWithInput label="Counterbore diameter" valueMm={hp.cbDia} minMm={hp.diameter + 0.5} maxMm={Math.max(hp.diameter + 1, Math.min(primaryPart.w, primaryPart.d) - 2)} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={v => setHoleParams(p => ({ ...p, cbDia: +v.toFixed(2) }))} />
+                        <SliderWithInput label="Counterbore depth" valueMm={hp.cbDepth} minMm={0.5} maxMm={Math.max(1, +(thickness - 0.5).toFixed(1))} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={v => setHoleParams(p => ({ ...p, cbDepth: +v.toFixed(2) }))} />
+                      </div>
+                    )}
+                    {hp.head === 'countersink' && (
+                      <div className="space-y-3">
+                        <SliderWithInput label="Countersink diameter" valueMm={hp.csDia} minMm={hp.diameter + 0.5} maxMm={Math.max(hp.diameter + 1, Math.min(primaryPart.w, primaryPart.d) - 2)} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={v => setHoleParams(p => ({ ...p, csDia: +v.toFixed(2) }))} />
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {[82, 90].map((a) => <button key={a} data-testid={'hole-cs-angle-' + a} onClick={() => setHoleParams(p => ({ ...p, csAngle: a }))} className={chip(hp.csAngle === a, 'border-orange-400 bg-orange-500/20 text-orange-200')}>{a}° {a === 90 ? '(metric)' : '(SAE)'}</button>)}
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <button data-testid="hole-nut-toggle" onClick={() => setHoleParams(p => ({ ...p, nut: !p.nut }))} className={'w-full ' + chip(hp.nut, 'border-sky-400 bg-sky-500/20 text-sky-200')}>{hp.nut ? 'Nut pocket on' : 'Add a nut pocket'}</button>
+                    </div>
+                    {hp.nut && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button data-testid="hole-nut-hex" onClick={() => setHoleParams(p => ({ ...p, nutShape: 'hex', nutAcross: row ? FAST.pocketSizes(row, 0.2).hexAF : p.nutAcross }))} className={chip(hp.nutShape === 'hex', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Hex nut</button>
+                          <button data-testid="hole-nut-square" onClick={() => setHoleParams(p => ({ ...p, nutShape: 'square', nutAcross: row ? FAST.pocketSizes(row, 0.2).squareAF : p.nutAcross }))} className={chip(hp.nutShape === 'square', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Square nut</button>
+                          <button data-testid="hole-nut-entry" onClick={() => setHoleParams(p => ({ ...p, nutSide: 'entry' }))} className={chip(hp.nutSide === 'entry', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Entry side</button>
+                          <button data-testid="hole-nut-exit" onClick={() => setHoleParams(p => ({ ...p, nutSide: 'exit' }))} className={chip(hp.nutSide === 'exit', 'border-sky-400 bg-sky-500/20 text-sky-200')}>Far side</button>
+                        </div>
+                        <SliderWithInput label="Nut pocket width (across flats)" valueMm={hp.nutAcross} minMm={2} maxMm={Math.max(4, Math.min(primaryPart.w, primaryPart.d) - 2)} stepMm={0.1} unit={unit} accentClass="text-sky-300" onChangeMm={v => setHoleParams(p => ({ ...p, nutAcross: +v.toFixed(2) }))} />
+                        <SliderWithInput label="Nut pocket depth" valueMm={hp.nutDepth} minMm={0.8} maxMm={Math.max(1.5, +(thickness - 0.5).toFixed(1))} stepMm={0.1} unit={unit} accentClass="text-sky-300" onChangeMm={v => setHoleParams(p => ({ ...p, nutDepth: +v.toFixed(2) }))} />
+                        <SliderWithInput label="Nut pocket turn" valueMm={hp.nutRot || 0} minMm={0} maxMm={60} stepMm={1} isRawUnit suffix="°" accentClass="text-sky-300" onChangeMm={v => setHoleParams(p => ({ ...p, nutRot: Math.round(v) }))} />
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="text-slate-300 font-medium mb-1">Direction <span className="text-slate-500 font-normal">({dirName})</span></div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {[['normal', 'Into face'], ['x', 'X'], ['y', 'Y'], ['z', 'Z']].map(([id, name]) => (
+                          <button key={id} data-testid={'hole-axis-' + id} onClick={() => setHoleParams(p => ({ ...p, axis: id }))} className={chip(hp.axis === id, 'border-emerald-400 bg-emerald-500/20 text-emerald-200')}>{name}</button>
                         ))}
                       </div>
                     </div>
+                    <div className="space-y-3">
+                      <SliderWithInput label="Hole X" valueMm={origin[0]} minMm={-primaryPart.w / 2} maxMm={primaryPart.w / 2} stepMm={0.1} unit={unit} accentClass="text-rose-300" onChangeMm={v => setHoleParams(p => ({ ...p, partId: primaryPart.id, origin: [+v.toFixed(2), origin[1], origin[2]], faceNormal: placed ? p.faceNormal : [0, 1, 0] }))} />
+                      <SliderWithInput label="Hole Y (height)" valueMm={origin[1]} minMm={0} maxMm={primaryPart.h} stepMm={0.1} unit={unit} accentClass="text-rose-300" onChangeMm={v => setHoleParams(p => ({ ...p, partId: primaryPart.id, origin: [origin[0], +v.toFixed(2), origin[2]], faceNormal: placed ? p.faceNormal : [0, 1, 0] }))} />
+                      <SliderWithInput label="Hole Z" valueMm={origin[2]} minMm={-primaryPart.d / 2} maxMm={primaryPart.d / 2} stepMm={0.1} unit={unit} accentClass="text-rose-300" onChangeMm={v => setHoleParams(p => ({ ...p, partId: primaryPart.id, origin: [origin[0], origin[1], +v.toFixed(2)], faceNormal: placed ? p.faceNormal : [0, 1, 0] }))} />
+                    </div>
 
-                    <div className="space-y-3 pt-1">
-                      <SliderWithInput
-                        label="Hole Width / Diameter (or Drag Ring)"
-                        valueMm={holeParams.diameter}
-                        minMm={1.5}
-                        maxMm={Math.max(4, Math.min(primaryPart.w, primaryPart.d) - 4)}
-                        stepMm={0.1}
-                        unit={unit}
-                        accentClass="text-rose-300"
-                        onChangeMm={v => setHoleParams(p => ({ ...p, preset: 'custom', diameter: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position X"
-                        valueMm={holeParams.offsetX}
-                        minMm={-(primaryPart.w / 2 - holeParams.diameter / 2 - 1)}
-                        maxMm={primaryPart.w / 2 - holeParams.diameter / 2 - 1}
-                        unit={unit}
-                        accentClass="text-rose-300"
-                        onChangeMm={v => setHoleParams(p => ({ ...p, offsetX: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position Z"
-                        valueMm={holeParams.offsetZ}
-                        minMm={-(primaryPart.d / 2 - holeParams.diameter / 2 - 1)}
-                        maxMm={primaryPart.d / 2 - holeParams.diameter / 2 - 1}
-                        unit={unit}
-                        accentClass="text-rose-300"
-                        onChangeMm={v => setHoleParams(p => ({ ...p, offsetZ: +v.toFixed(1) }))}
-                      />
+                    <div data-testid="hole-length-help" className="text-[11px] leading-snug text-emerald-200 bg-emerald-950/40 border border-emerald-800/60 rounded-lg px-2 py-1.5">
+                      {help.text}
                     </div>
 
                     <button onClick={applyHoleFeature} className="w-full py-2.5 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold">
                       Apply Hole / Mount
                     </button>
                   </>
-                )}
+                  );
+                })()}
+
+                {/* OUTSIDE THREAD TOOL */}
+                {activeTool === 'thread' && (() => {
+                  const tp = threadParams;
+                  const isRound = !!primaryPart && (primaryPart.shape === 'cylinder' || primaryPart.shape === 'tube');
+                  const dims = threadDims(tp, primaryPart);
+                  const ext = dims.ext;
+                  const row = FAST.BY_ID[tp.preset];
+                  const sel = 'mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-white';
+                  const chip = (on) => `py-1.5 px-2 rounded-lg border font-medium ${on ? 'border-amber-400 bg-amber-500/20 text-amber-200' : 'border-slate-800 bg-slate-900 text-slate-400'}`;
+                  const setSize = (id) => setThreadParams(p => ({ ...p, preset: id, pitch: null, diameter: id === 'custom' ? p.diameter : FAST.BY_ID[id].major }));
+                  const cylinderDia = primaryPart ? Math.min(primaryPart.w, primaryPart.d) : 0;
+                  const tooThin = isRound && cylinderDia < ext.major - 0.05;
+                  const tooFat = isRound && cylinderDia > ext.nominalMajor + 0.6;
+                  return (
+                  <>
+                    <div data-testid="thread-help" className="text-[11px] leading-snug text-slate-400 bg-slate-900/70 border border-slate-800 rounded-lg px-2 py-1.5">
+                      Select a cylinder or tube, pick a size, and set where the thread starts. The orange preview is the real thread. Press Apply to cut it.
+                    </div>
+                    {!isRound && (
+                      <div data-testid="thread-need-cylinder" className="text-[11px] text-amber-200 bg-amber-950/40 border border-amber-800/60 rounded-lg px-2 py-1.5">
+                        Select a cylinder or tube first. Add one from Import / Add, then come back here.
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="text-[11px] text-slate-400">Size
+                        <select data-testid="thread-preset" value={tp.preset} onChange={(e) => setSize(e.target.value)} className={sel}>
+                          <option value="custom">Custom diameter</option>
+                          <optgroup label="Metric">
+                            {FAST.TABLE.filter(r => r.system === 'metric').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
+                          <optgroup label="SAE / inch">
+                            {FAST.TABLE.filter(r => r.system === 'imperial').map((r) => <option key={r.id} value={r.id}>{FAST.label(r)}</option>)}
+                          </optgroup>
+                        </select>
+                      </label>
+                      <label className="text-[11px] text-slate-400">Thread series
+                        <select data-testid="thread-series" disabled={!row} value={tp.series} onChange={(e) => setThreadParams(p => ({ ...p, series: e.target.value, pitch: null }))} className={sel + ' disabled:opacity-40'}>
+                          <option value="coarse">{row && row.system === 'imperial' ? 'UNC (coarse)' : 'Coarse'}</option>
+                          <option value="fine">{row && row.system === 'imperial' ? 'UNF (fine)' : 'Fine'}</option>
+                        </select>
+                      </label>
+                      <label className="text-[11px] text-slate-400 col-span-2">3D-print fit
+                        <select data-testid="thread-fit" value={tp.fit} onChange={(e) => setThreadParams(p => ({ ...p, fit: e.target.value }))} className={sel}>
+                          <option value="loose">Loose (turns freely, {FAST.THREAD_FIT.loose} mm smaller)</option>
+                          <option value="normal">Normal ({FAST.THREAD_FIT.normal} mm smaller)</option>
+                          <option value="snug">Snug ({FAST.THREAD_FIT.snug} mm smaller)</option>
+                        </select>
+                      </label>
+                    </div>
+                    {tp.preset === 'custom' && (
+                      <SliderWithInput label="Thread diameter" valueMm={tp.diameter} minMm={1.5} maxMm={60} stepMm={0.1} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, diameter: +v.toFixed(2), pitch: p.pitch }))} />
+                    )}
+                    <SliderWithInput label="Thread pitch" decimals={2} valueMm={+ext.pitch.toFixed(3)} minMm={0.25} maxMm={6} stepMm={0.05} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, pitch: +v.toFixed(3) }))} />
+                    <SliderWithInput label="Thread length" valueMm={+dims.length.toFixed(2)} minMm={0.5} maxMm={Math.max(1, primaryPart ? primaryPart.h : 50)} stepMm={0.5} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, length: +v.toFixed(2) }))} />
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button data-testid="thread-start-top" onClick={() => setThreadParams(p => ({ ...p, start: 'top' }))} className={chip(tp.start === 'top')}>Start at top</button>
+                      <button data-testid="thread-start-bottom" onClick={() => setThreadParams(p => ({ ...p, start: 'bottom' }))} className={chip(tp.start === 'bottom')}>Start at bottom</button>
+                    </div>
+                    <SliderWithInput label="Start offset from that end" valueMm={+dims.offset.toFixed(2)} minMm={0} maxMm={Math.max(0.1, primaryPart ? +(primaryPart.h - dims.length).toFixed(2) : 50)} stepMm={0.5} unit={unit} accentClass="text-amber-300" onChangeMm={v => setThreadParams(p => ({ ...p, offset: +v.toFixed(2) }))} />
+                    <div data-testid="thread-info" className="text-[11px] leading-snug text-emerald-200 bg-emerald-950/40 border border-emerald-800/60 rounded-lg px-2 py-1.5">
+                      {tp.preset === 'custom' ? ext.nominalMajor + ' mm' : FAST.label(row)} x {ext.pitch.toFixed(2)} mm pitch. Printed outside diameter {ext.major.toFixed(2)} mm, root {ext.minor.toFixed(2)} mm: it fits a printed {tp.preset === 'custom' ? 'hole made for ' + ext.nominalMajor + ' mm' : 'threaded ' + tp.preset + ' hole'} with the {tp.fit} fit.
+                    </div>
+                    {tooThin && (
+                      <div data-testid="thread-warning" className="text-[11px] text-amber-200 bg-amber-950/40 border border-amber-800/60 rounded-lg px-2 py-1.5 space-y-1">
+                        <div>This cylinder is {cylinderDia.toFixed(1)} mm across, thinner than the {ext.major.toFixed(2)} mm thread, so the crests would be cut flat.</div>
+                        <button data-testid="thread-fit-cylinder" type="button" onClick={() => { pushUndo('Resize cylinder', '↔'); setParts(prev => prev.map(q => q.id === primaryPart.id ? { ...q, w: +ext.major.toFixed(2), d: +ext.major.toFixed(2) } : q)); }} className="px-2 py-1 rounded border border-amber-400 text-amber-100">Make the cylinder {ext.major.toFixed(2)} mm</button>
+                      </div>
+                    )}
+                    {tooFat && (
+                      <div data-testid="thread-note" className="text-[11px] text-slate-400">The cylinder is wider than the thread, so the thread area is cut down to {ext.major.toFixed(2)} mm and the rest stays full size.</div>
+                    )}
+                    {primaryPart && (primaryPart.threads || []).length > 0 && (
+                      <button data-testid="thread-clear" type="button" onClick={() => { pushUndo('Remove threads', '⌇'); setParts(prev => prev.map(q => q.id === primaryPart.id ? { ...q, threads: [] } : q)); showToast('Removed the threads from this part'); }} className="w-full py-1.5 rounded-lg border border-slate-600 text-slate-300 hover:bg-slate-800">Remove {(primaryPart.threads || []).length} thread{(primaryPart.threads || []).length === 1 ? '' : 's'} from this part</button>
+                    )}
+                    <button data-testid="thread-apply" disabled={!isRound} onClick={applyThreadFeature} className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold disabled:opacity-40">
+                      Apply Thread
+                    </button>
+                  </>
+                  );
+                })()}
 
                 {/* INDENT / POCKET DIP TOOL */}
                 {activeTool === 'indent' && primaryPart && (
@@ -4246,9 +5674,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                     <div className="space-y-3 pt-1">
                       <SliderWithInput
                         label="Pocket Width (X — Drag Amber Tab)"
-                        valueMm={Math.min(primaryPart.w - 3, indentParams.w)}
+                        valueMm={Math.min(Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3, indentParams.w)}
                         minMm={4}
-                        maxMm={Math.max(5, primaryPart.w - 3)}
+                        maxMm={Math.max(5, Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3)}
                         stepMm={0.5}
                         unit={unit}
                         accentClass="text-orange-300"
@@ -4256,9 +5684,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       />
                       <SliderWithInput
                         label="Pocket Length (Z — Drag Front Tab)"
-                        valueMm={Math.min(primaryPart.d - 3, indentParams.d)}
+                        valueMm={Math.min(Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3, indentParams.d)}
                         minMm={4}
-                        maxMm={Math.max(5, primaryPart.d - 3)}
+                        maxMm={Math.max(5, Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 3)}
                         stepMm={0.5}
                         unit={unit}
                         accentClass="text-orange-300"
@@ -4266,9 +5694,9 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       />
                       <SliderWithInput
                         label="Dip Depth (Y — Drag Top Cone)"
-                        valueMm={Math.min(primaryPart.h - 1.2, indentParams.depth)}
+                        valueMm={Math.min(Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 1.2, indentParams.depth)}
                         minMm={0.8}
-                        maxMm={Math.max(1.2, primaryPart.h - 1.2)}
+                        maxMm={Math.max(1.2, Math.max(primaryPart.w, primaryPart.d, primaryPart.h) - 1.2)}
                         stepMm={0.2}
                         unit={unit}
                         accentClass="text-rose-300"
@@ -4286,35 +5714,31 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                           onChangeMm={v => setIndentParams(p => ({ ...p, edgeRadius: +v.toFixed(1) }))}
                         />
                       )}
-                      <SliderWithInput
-                        label="Position X"
-                        valueMm={indentParams.offsetX}
-                        minMm={-Math.max(0, primaryPart.w / 2 - indentParams.w / 2 - 1)}
-                        maxMm={Math.max(0, primaryPart.w / 2 - indentParams.w / 2 - 1)}
-                        unit={unit}
-                        accentClass="text-orange-300"
-                        onChangeMm={v => setIndentParams(p => ({ ...p, offsetX: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position Z"
-                        valueMm={indentParams.offsetZ}
-                        minMm={-Math.max(0, primaryPart.d / 2 - indentParams.d / 2 - 1)}
-                        maxMm={Math.max(0, primaryPart.d / 2 - indentParams.d / 2 - 1)}
-                        unit={unit}
-                        accentClass="text-orange-300"
-                        onChangeMm={v => setIndentParams(p => ({ ...p, offsetZ: +v.toFixed(1) }))}
-                      />
-                      <SliderWithInput
-                        label="Position Y"
-                        testId="indent-y"
-                        valueMm={indentParams.offsetY || 0}
-                        minMm={0}
-                        maxMm={Math.max(0, primaryPart.h - 1)}
-                        unit={unit}
-                        accentClass="text-orange-300"
-                        onChangeMm={v => setIndentParams(p => ({ ...p, offsetY: +v.toFixed(1) }))}
-                      />
                     </div>
+                    {(() => {
+                      const ip = indentParams;
+                      const placed = ip.partId === primaryPart.id && ip.origin;
+                      const origin = placed ? ip.origin : [0, primaryPart.h, 0];
+                      const n = placed ? ip.faceNormal : [0, 1, 0];
+                      const upd = (i) => (v) => setIndentParams(p => {
+                        const o = origin.slice();
+                        o[i] = +v.toFixed(2);
+                        return { ...p, partId: primaryPart.id, origin: o, faceNormal: placed ? p.faceNormal : [0, 1, 0] };
+                      });
+                      const rows = [
+                        { i: 0, label: 'Position X', testId: 'indent-x', min: -primaryPart.w / 2, max: primaryPart.w / 2 },
+                        { i: 1, label: 'Position Y (height)', testId: 'indent-y', min: 0, max: primaryPart.h },
+                        { i: 2, label: 'Position Z', testId: 'indent-z', min: -primaryPart.d / 2, max: primaryPart.d / 2 },
+                      ].filter((r) => Math.abs(n[r.i]) < 0.7);
+                      return (
+                        <div className="space-y-3">
+                          <div className="text-[11px] text-slate-500">Click any face, including a side wall, to put the pocket there. Slide the pocket across that face:</div>
+                          {rows.map((r) => (
+                            <SliderWithInput key={r.testId} label={r.label} testId={r.testId} valueMm={origin[r.i]} minMm={r.min} maxMm={r.max} stepMm={0.1} unit={unit} accentClass="text-orange-300" onChangeMm={upd(r.i)} />
+                          ))}
+                        </div>
+                      );
+                    })()}
 
                     <button onClick={applyIndentFeature} className="w-full py-2.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 font-bold shadow-lg shadow-orange-500/20">
                       Apply Indent / Pocket Dip
@@ -4483,36 +5907,23 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                 </div>
               </div>
 
-              {inspectorLayout.floating && (
-                <>
-                  <div
-                    onPointerDown={(e) => startPanelResize(e, 'inspector', 'e', inspectorLayout)}
-                    title="Drag right edge to resize width"
-                    className="absolute right-0 top-0 bottom-3 w-1.5 cursor-ew-resize hover:bg-sky-400/50 transition z-40"
-                  />
-                  <div
-                    onPointerDown={(e) => startPanelResize(e, 'inspector', 's', inspectorLayout)}
-                    title="Drag bottom edge to resize height"
-                    className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize hover:bg-sky-400/50 transition z-40"
-                  />
-                  <div
-                    onPointerDown={(e) => startPanelResize(e, 'inspector', 'se', inspectorLayout)}
-                    title="Drag corner to resize window"
-                    className="absolute right-0 bottom-0 w-3.5 h-3.5 cursor-nwse-resize flex items-end justify-end p-0.5 text-[9px] text-slate-500 hover:text-sky-300 z-40"
-                  >
-                    ◢
-                  </div>
-                </>
-              )}
+              {inspectorLayout.floating && resizeHandles('inspector', inspectorLayout, 'sky')}
               {panelsStacked && ollamaOpen && (
-              <div data-testid="ai-docked" className="flex-1 min-h-[140px] border-t border-purple-500/40 flex flex-col overflow-hidden bg-slate-950/40">
+              <div
+                data-testid="ai-docked"
+                style={dockView === 'ai' ? undefined : { flex: '0 0 auto', height: '40%', minHeight: 200, maxHeight: '60%' }}
+                className={`${dockView === 'tools' ? 'hidden' : dockView === 'ai' ? 'flex-1' : ''} border-t border-purple-500/40 flex flex-col overflow-hidden bg-slate-950/40`}
+              >
                 <div data-testid="ai-panel-header" className="px-3 py-2 border-b border-purple-500/30 flex items-center justify-between shrink-0">
-                  <span className="text-xs font-bold text-purple-200">AI Help</span>
+                  <span className="text-xs font-bold text-purple-200 flex items-center gap-2">AI Help
+                    <button data-testid="ai-undock" type="button" onClick={() => setPanelsStacked(false)} title="Pull AI Help out into its own window" className="px-2 py-0.5 rounded border border-purple-400 text-[10px] font-semibold">Undock</button>
+                  </span>
                   <div className="flex items-center gap-1.5">
                     <button data-testid="ai-settings-open" onClick={() => setAiSettingsOpen(true)} title="AI provider settings" className="px-1.5 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-[11px] text-white">⚙</button>
                     <button data-testid="ai-connect" onClick={connectOllama} className="px-2 py-0.5 rounded bg-purple-500/30 hover:bg-purple-500/50 text-[10px] font-semibold text-white">
                       {ollamaStatus === 'connected' ? 'Connected' : 'Connect'}
                     </button>
+                    <button data-testid="ai-docked-close" type="button" onClick={() => setOllamaOpen(false)} title="Close AI Help" className="text-purple-300 hover:text-white text-xs px-1">✕</button>
                   </div>
                 </div>
                 <div className="p-3 flex-1 overflow-y-auto space-y-2 text-xs min-h-0">
@@ -4521,6 +5932,8 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       {m.text}
                     </div>
                   ))}
+                  {aiNoticeNode()}
+                  {aiStatusNode()}
                 </div>
                 <div className="p-2 border-t border-slate-800 flex gap-1.5 shrink-0">
                   <input
@@ -4543,11 +5956,15 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
             {/* CLICK-AND-DRAG MOVABLE & RESIZABLE LOCAL OLLAMA AI DRAWER */}
             {ollamaOpen && !panelsStacked && (
               <div
-                style={{ left: aiPanelPos.x, top: aiPanelPos.y, width: aiPanelPos.w, height: aiPanelPos.h }}
-                className="fixed z-30 glass-panel border border-purple-500/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+                data-testid="ai-floating"
+                style={{ left: aiPanelPos.x, top: aiPanelPos.y, width: aiPanelPos.w, height: Math.min(aiPanelPos.h, Math.max(200, bottomLimit() - aiPanelPos.y)) }}
+                className={`fixed z-30 glass-panel border ${dockHint === 'ai' ? 'border-sky-400 ring-4 ring-sky-400/80' : 'border-purple-500/50'} rounded-2xl shadow-2xl flex flex-col overflow-hidden`}
               >
+                {dockHint === 'ai' && (
+                  <div className="absolute inset-0 z-50 pointer-events-none flex items-center justify-center bg-sky-500/15 text-sky-100 font-bold text-sm text-center px-6">Release to stack the tools with AI Help</div>
+                )}
                 <div
-                  onPointerDown={(e) => startPanelDrag(e, 'aiPanel', aiPanelPos.x, aiPanelPos.y, aiPanelPos.w)}
+                  onPointerDown={(e) => startPanelDrag(e, 'aiPanel', aiPanelPos.x, aiPanelPos.y, aiPanelPos.w)} style={PANEL_TOUCH}
                   data-testid="ai-panel-header"
                   title="Drag this header onto the tool dock to snap AI Help into the column."
                   className="px-3.5 py-2.5 bg-purple-950/50 border-b border-purple-500/30 flex items-center justify-between cursor-grab active:cursor-grabbing shrink-0"
@@ -4578,6 +5995,8 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       {m.text}
                     </div>
                   ))}
+                  {aiNoticeNode()}
+                  {aiStatusNode()}
                 </div>
                 <div className="p-2 border-t border-slate-800 flex gap-1.5 shrink-0">
                   <input
@@ -4594,28 +6013,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   </button>
                 </div>
 
-                <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'w', aiPanelPos)}
-                  title="Drag left edge to resize width"
-                  className="absolute left-0 top-0 bottom-3 w-1.5 cursor-ew-resize hover:bg-purple-400/50 transition z-40"
-                />
-                <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'e', aiPanelPos)}
-                  title="Drag right edge to resize width"
-                  className="absolute right-0 top-0 bottom-3 w-1.5 cursor-ew-resize hover:bg-purple-400/50 transition z-40"
-                />
-                <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 's', aiPanelPos)}
-                  title="Drag bottom edge to resize height"
-                  className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize hover:bg-purple-400/50 transition z-40"
-                />
-                <div
-                  onPointerDown={(e) => startPanelResize(e, 'aiPanel', 'se', aiPanelPos)}
-                  title="Drag corner to resize AI window"
-                  className="absolute right-0 bottom-0 w-3.5 h-3.5 cursor-nwse-resize flex items-end justify-end p-0.5 text-[9px] text-purple-400/70 hover:text-purple-200 z-40"
-                >
-                  ◢
-                </div>
+                {resizeHandles('aiPanel', aiPanelPos, 'purple')}
               </div>
             )}
 
@@ -4634,6 +6032,7 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   <p className="text-slate-400">{preset.hint}</p>
                   <label className="block text-slate-400">Base URL
                     <input data-testid="ai-base-url" value={baseUrlValue} onChange={(e) => setAiSettings(prev => ({ ...prev, urls: { ...prev.urls, [preset.id]: e.target.value } }))} placeholder="http://100.66.193.22:11434" className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
+                    <span data-testid="ai-effective-url" className="block mt-1 text-[11px] text-slate-500">Calls go to: {window.SnapPartAI.normalizeBase(preset, currentBaseUrl()) || '(enter a Base URL)'}</span>
                   </label>
                   <label className="block text-slate-400">{preset.needsKey ? 'API key' : 'API key (optional)'}
                     <span className="mt-1 flex gap-1.5">
@@ -4650,6 +6049,10 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                   <label className="block text-slate-400">Model
                     <input data-testid="ai-model" list="ai-model-list" value={currentModel()} onChange={(e) => { const value = e.target.value; setSelectedModel(value); setAiSettings(prev => ({ ...prev, models: { ...prev.models, [preset.id]: value } })); }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
                     <datalist id="ai-model-list">{aiModelChoices.map(name => <option key={name} value={name} />)}</datalist>
+                  </label>
+                  <label className="block text-slate-400">Request timeout (seconds, 30 to 3600)
+                    <input data-testid="ai-timeout" type="number" min="30" max="3600" step="30" value={aiSettings.timeoutSec == null ? 600 : aiSettings.timeoutSec} onChange={(e) => { const v = e.target.value; setAiSettings(prev => ({ ...prev, timeoutSec: v === '' ? '' : Number(v) })); }} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white" />
+                    <span className="block mt-1 text-slate-500">How long to wait for an answer. Large models on a CPU can need several minutes. Currently {aiTimeoutSec} s.</span>
                   </label>
                   <div className="flex gap-1.5">
                     <button data-testid="ai-refresh-models" type="button" onClick={connectOllama} className="px-3 py-1.5 rounded-lg border border-purple-400 text-purple-100">Refresh models</button>
@@ -4695,6 +6098,14 @@ Return ONLY a valid JSON object (no markdown) with optional fields:
                       Download .STL
                     </button>
                   </div>
+                </div>
+              </div>
+            )}
+
+            {dropActive && (
+              <div data-testid="drop-overlay" className="fixed inset-0 z-[60] pointer-events-none flex items-center justify-center bg-sky-500/10 border-4 border-dashed border-sky-400/70">
+                <div className="px-5 py-3 rounded-2xl bg-slate-900/95 border border-sky-400 text-sky-100 text-sm font-semibold shadow-2xl">
+                  Drop an STL, 3MF or OBJ file to import it
                 </div>
               </div>
             )}

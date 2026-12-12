@@ -27,6 +27,8 @@
   function normalizeBase(preset, baseUrl) {
     let value = String(baseUrl || '').trim();
     if (!value) value = preset && preset.baseUrl ? preset.baseUrl : '';
+    // "192.168.1.5:11434" and "localhost:11434" are accepted without the http://.
+    if (value && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = 'http://' + value;
     value = value.replace(/\/+$/, '');
     if (preset && preset.kind === 'ollama') value = value.replace(/\/v1$/i, '');
     return value;
@@ -63,12 +65,16 @@
     return scrub(body, secret);
   }
 
-  function explain(res, label, baseUrl, kind, desktop, secret) {
-    if (res.error === 'timeout') {
-      return 'The request to ' + label + ' timed out. Check the URL and try again.';
+  function explain(res, label, baseUrl, kind, desktop, secret, timeoutMs) {
+    const errorText = String(res.error || '');
+    const timedOut = res.kind === 'timeout' || res.error === 'timeout' || (!res.kind && /timed out|timeout/i.test(errorText));
+    if (timedOut) {
+      const secs = timeoutMs ? Math.round(timeoutMs / 1000) : 0;
+      return label + ' was reached, but it did not finish answering' + (secs ? ' within ' + secs + ' seconds' : ' in time') +
+        '. A large model on a CPU can be slow. Raise the timeout in the AI settings and try again.';
     }
     if (!res.status) {
-      const detail = res.error ? String(res.error) : '';
+      const detail = errorText;
       let msg = "Couldn't reach " + label + (baseUrl ? ' at ' + baseUrl : '') + '.';
       if (detail) msg += ' ' + detail;
       else if (kind === 'ollama') msg += ' Start Ollama, or check that the URL is correct.';
@@ -109,7 +115,7 @@
     else url = joinUrl(base, '/models');
     const res = await opts.http(url, { method: 'GET', headers, timeoutMs: opts.timeoutMs || 12000 });
     if (!res.ok) {
-      return { ok: false, message: explain(res, preset.label, base, preset.kind, opts.desktop, opts.apiKey), models: [] };
+      return { ok: false, message: explain(res, preset.label, base, preset.kind, opts.desktop, opts.apiKey, opts.timeoutMs || 12000), models: [] };
     }
     let data;
     try { data = JSON.parse(res.text || '{}'); } catch (err) {
@@ -155,11 +161,11 @@
     };
   }
 
-  function ollamaBody(model, system, prompt, image) {
+  function ollamaBody(model, system, prompt, image, streaming) {
     const user = image ? prompt + '\n[image attached]' : prompt;
     const body = {
       model,
-      stream: false,
+      stream: !!streaming,
       format: 'json',
       messages: [
         { role: 'system', content: system },
@@ -192,8 +198,57 @@
       method: 'POST',
       headers: authHeaders(opts.preset.kind, opts.apiKey, opts.desktop),
       body: JSON.stringify(body),
-      timeoutMs: opts.timeoutMs || 60000,
+      timeoutMs: opts.timeoutMs || 600000,
     });
+  }
+
+  // Ollama sends one JSON object per line while it works. This collects the answer, notes whether the
+  // model is still "thinking" or already writing, and tells the page how far along it is.
+  async function streamOllama(opts, url, body) {
+    const started = Date.now();
+    const state = { buffer: '', content: '', thinking: '', error: '' };
+    const progress = () => {
+      if (typeof opts.onProgress !== 'function') return;
+      opts.onProgress({
+        elapsedMs: Date.now() - started,
+        phase: state.content ? 'writing' : state.thinking ? 'thinking' : 'waiting',
+        contentChars: state.content.length,
+        thinkingChars: state.thinking.length,
+      });
+    };
+    const consume = (line) => {
+      let obj;
+      try { obj = JSON.parse(line); } catch (err) { return; }
+      if (!obj || typeof obj !== 'object') return;
+      if (obj.error) state.error = String(obj.error);
+      const message = obj.message || {};
+      if (message.content) state.content += message.content;
+      if (message.thinking) state.thinking += message.thinking;
+      if (typeof obj.response === 'string') state.content += obj.response;
+    };
+    const feed = (text) => {
+      state.buffer += text;
+      let at;
+      while ((at = state.buffer.indexOf('\n')) >= 0) {
+        const line = state.buffer.slice(0, at).trim();
+        state.buffer = state.buffer.slice(at + 1);
+        if (line) consume(line);
+      }
+      progress();
+    };
+    progress();
+    const headers = authHeaders('ollama', '', opts.desktop);
+    let res;
+    if (typeof opts.stream === 'function') {
+      res = await opts.stream(url, { method: 'POST', headers, body: JSON.stringify(body), timeoutMs: opts.timeoutMs || 600000, onChunk: feed });
+    } else {
+      res = await opts.http(url, { method: 'POST', headers, body: JSON.stringify(Object.assign({}, body, { stream: false })), timeoutMs: opts.timeoutMs || 600000 });
+      if (res.ok) feed(res.text || '');
+    }
+    const rest = state.buffer.trim();
+    state.buffer = '';
+    if (rest) consume(rest);
+    return { res, state };
   }
 
   async function complete(opts) {
@@ -206,9 +261,11 @@
     const userPrompt = opts.prompt;
     let res;
     let data;
+    let streamed = null;
     if (preset.kind === 'ollama') {
       const chatOpts = Object.assign({}, opts, { apiKey: '' });
-      res = await postJSON(chatOpts, joinUrl(base, '/api/chat'), ollamaBody(opts.model, opts.system, userPrompt, opts.image));
+      streamed = await streamOllama(chatOpts, joinUrl(base, '/api/chat'), ollamaBody(opts.model, opts.system, userPrompt, opts.image, true));
+      res = streamed.res;
     } else if (preset.kind === 'anthropic') {
       res = await postJSON(opts, joinUrl(base, '/v1/messages'), anthropicBody(opts.model, opts.system, userPrompt, opts.image));
     } else {
@@ -230,12 +287,24 @@
     }
 
     if (!res.ok) {
-      return { ok: false, message: explain(res, preset.label, base, preset.kind, opts.desktop, opts.apiKey) };
+      if (streamed && streamed.state.error && res.status) {
+        return { ok: false, message: preset.label + ': ' + scrub(streamed.state.error, opts.apiKey) };
+      }
+      return { ok: false, message: explain(res, preset.label, base, preset.kind, opts.desktop, opts.apiKey, opts.timeoutMs || 600000) };
     }
-    try { data = JSON.parse(res.text || '{}'); } catch (err) {
-      return { ok: false, message: preset.label + ' returned a response that was not JSON.' };
+    let text;
+    if (streamed) {
+      if (streamed.state.error) return { ok: false, message: preset.label + ': ' + scrub(streamed.state.error, opts.apiKey) };
+      text = streamed.state.content;
+      if (!text && streamed.state.thinking) {
+        return { ok: false, message: preset.label + ' only produced reasoning and no answer. Try again, or pick a different model.' };
+      }
+    } else {
+      try { data = JSON.parse(res.text || '{}'); } catch (err) {
+        return { ok: false, message: preset.label + ' returned a response that was not JSON.' };
+      }
+      text = readContent(preset.kind, data);
     }
-    const text = readContent(preset.kind, data);
     const ops = parseOps(text);
     if (!ops || typeof ops !== 'object') {
       return { ok: false, message: 'The model reply was not usable JSON, so SnapPart used the built-in editor.' };
