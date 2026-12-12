@@ -107,6 +107,9 @@ jobs:
 
   macos-smoke:
     name: Packaged app (macOS)
+    # The Mac installer is built separately on a Mac, so the hosted macOS job
+    # does not run for pull requests or v* release tags.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: macos-latest
     needs: test
     timeout-minutes: 50
